@@ -10861,6 +10861,17 @@ function confirmCropAndProcess() {
   processHandwrittenImageFile(croppedDataUrl);
 }
 
+// ⏎ 크롭 모달이 열려 있을 때 Enter = "선택 영역 파싱" 버튼과 동일.
+// window 캡처 단계에서 가로채 다른 화면의 Enter 단축키·포커스된 버튼(모달을 연 버튼 등)이 함께 반응하지 않게 막는다.
+window.addEventListener('keydown', function(e) {
+  if (e.key !== 'Enter' || e.isComposing || e.repeat) return;
+  const modal = document.getElementById('imageCropModal');
+  if (!modal || modal.style.display !== 'flex') return;
+  e.preventDefault();
+  e.stopPropagation();
+  confirmCropAndProcess();
+}, true);
+
 /**
  * ⚡ 와츠앱(WhatsApp) 수준 클라이언트 초압축 엔진
  * 스마트폰 초고화질 사진(8~15MB)을 브라우저 Canvas에서 0.05초 만에
