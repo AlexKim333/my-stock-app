@@ -10330,6 +10330,23 @@ function ocrCodeKey(code) {
 // 품번이 실제로 다른 후보의 최대 점수. 화면 배지 기준(95↑ 초록, 80↑ 파랑, 그 아래 ⚠️)에서 ⚠️가 되도록 80 미만.
 const DIFFERENT_CODE_MAX_SCORE = 0.75;
 
+/**
+ * OCR 품목 매칭: 적힌 그대로인 modelo_raw에 등록된 별명이 있으면 그것을 먼저 쓰고, 없으면 보정된 modelo로 매칭한다.
+ * 별명은 수정 화면의 'OCR 원문'(modelo_raw)으로 학습되므로, modelo만 보면 학습한 별명이 적용되지 않는다.
+ */
+function findOcrCatalogMatch(modelo, modeloRaw, catalog, threshold = 0.55) {
+  const raw = String(modeloRaw || '').trim();
+  if (raw && catalog && catalog.length > 0) {
+    const alias = resolveModelAliasExact(raw);
+    if (alias) {
+      const targetClean = alias.targetModel.replace(/[\s_\-\/]/g, '').toLowerCase();
+      const item = catalog.find(it => (it.name || '').replace(/[\s_\-\/]/g, '').toLowerCase() === targetClean);
+      if (item) return { item, score: 1.0, isAlias: true, rawAlias: alias.rawAlias };
+    }
+  }
+  return findBestCatalogMatch(modelo || raw, catalog, threshold);
+}
+
 function findBestCatalogMatch(query, catalog, threshold = 0.55, options = {}) {
   if (!catalog || catalog.length === 0) return null;
   const q = (query || '').toLowerCase().trim();
@@ -11063,7 +11080,7 @@ function onStockAuditSheetExtracted(res) {
   let addedCount = 0;
 
   invoiceItems.forEach(inv => {
-    const matchMaster = findBestCatalogMatch(inv.modelo, stockDataCache, 0.6);
+    const matchMaster = findOcrCatalogMatch(inv.modelo, inv.modelo_raw, stockDataCache, 0.6);
     const itemName = matchMaster ? matchMaster.item.name : inv.modelo;
     const boxContent = matchMaster ? matchMaster.item.boxContent : 0;
     const color = inv.color || (matchMaster ? matchMaster.item.color : 'SURTIDO');
@@ -11150,7 +11167,7 @@ function applyCartaDePorteDelta(res) {
   // 2. 송장에는 있는데 기존 테이블에 없던 신규/대체 품목 추가
   invoiceItems.forEach((inv, i) => {
     if (!matchedInvoiceIndexes.has(i)) {
-      const matchMaster = findBestCatalogMatch(inv.modelo, stockDataCache, 0.6);
+      const matchMaster = findOcrCatalogMatch(inv.modelo, inv.modelo_raw, stockDataCache, 0.6);
       const itemName = matchMaster ? matchMaster.item.name : inv.modelo;
       const boxContent = matchMaster ? matchMaster.item.boxContent : 0;
       const color = inv.color || (matchMaster ? matchMaster.item.color : 'SURTIDO');
@@ -11219,7 +11236,7 @@ function loadCartaDePorteDirectly(res) {
   const originWh = (res.origin_warehouse || 'PANTACO').toUpperCase().trim();
 
   invoiceItems.forEach(inv => {
-    const matchMaster = findBestCatalogMatch(inv.modelo, stockDataCache, 0.6);
+    const matchMaster = findOcrCatalogMatch(inv.modelo, inv.modelo_raw, stockDataCache, 0.6);
     const itemName = matchMaster ? matchMaster.item.name : inv.modelo;
     const boxContent = matchMaster ? matchMaster.item.boxContent : 0;
     const color = inv.color || (matchMaster ? matchMaster.item.color : 'SURTIDO');
@@ -12121,8 +12138,12 @@ function onHandwrittenExtracted(data) {
       const queryBase = base || rawModel;
       const combinedQuery = queryBase ? `${queryBase} ${color}`.trim() : color;
 
-      // 0순위: 모델 코드(queryBase) 또는 복합 쿼리(combinedQuery)의 별명사전 룰북 우선 검사
-      const aliasDirect = resolveModelAliasExact(queryBase) || resolveModelAliasExact(combinedQuery);
+      // 0순위: 별명사전 룰북 우선 검사.
+      // 별명은 적힌 그대로인 modelo_raw로 학습되므로(수정 시 'OCR 원문'), 그것부터 찾는다. modelo는 Gemini가
+      // 카탈로그로 보정한 값이라(예: 'DS XL' → 'DS(G)') 그것만 보면 등록된 별명이 영영 적용되지 않는다.
+      const literalRaw = String(r.modelo_raw || '').trim();
+      const aliasDirect = (literalRaw && resolveModelAliasExact(literalRaw))
+        || resolveModelAliasExact(queryBase) || resolveModelAliasExact(combinedQuery);
       const catalogLoaded = stockDataCache && stockDataCache.length > 0;
       const aliasItem = aliasDirect && (stockDataCache || []).find(it =>
         (it.name || '').replace(/[\s_\-\/]/g, '').toLowerCase() === aliasDirect.targetModel.replace(/[\s_\-\/]/g, '').toLowerCase()
@@ -12279,7 +12300,7 @@ function onHandwrittenExtracted(data) {
       indiv: rowIndivQty,
       score: rowMatchScore,
       isAlias: matchRes ? !!matchRes.isAlias : false,
-      rawAlias: (matchRes && matchRes.isAlias) ? (rawModel || matchRes.rawAlias || '') : ''
+      rawAlias: (matchRes && matchRes.isAlias) ? (matchRes.rawAlias || rawModel || '') : ''
     });
   });
 
