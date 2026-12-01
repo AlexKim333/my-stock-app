@@ -66,7 +66,7 @@ process.env.VITE_SUPABASE_URL ||= 'https://example.supabase.co'
 process.env.VITE_SUPABASE_ANON_KEY ||= 'anon-key'
 const realFetch = globalThis.fetch
 globalThis.fetch = (url, opts) => String(url).includes('/rpc/rpc_session_info')
-  ? Promise.resolve(new Response(JSON.stringify({ success: true }), { status: 200 }))
+  ? Promise.resolve(new Response(JSON.stringify({ success: true, user: { access_level: 'admin' } }), { status: 200 }))
   : realFetch(url, opts)
 const { default: handler } = await import(pathToFileURL(path.join(ROOT, 'api/ocr.js')).href)
 

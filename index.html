@@ -8647,7 +8647,7 @@ function updateAiTokenPill(usageMetadata, usedModel) {
   const prompt = (usageMetadata.promptTokenCount || 0).toLocaleString();
   const output = (usageMetadata.candidatesTokenCount || 0).toLocaleString();
   const thoughts = usageMetadata.thoughtsTokenCount ? usageMetadata.thoughtsTokenCount.toLocaleString() : '0';
-  const model = usedModel || 'gemini-3.7-flash';
+  const model = usedModel || 'gemini-3.6-flash';
 
   label.textContent = `AI: ${total} 토큰`;
   pill.title = `[최근 AI 토큰 소비 내역]\n• 총 토큰: ${total}\n• 입력(Prompt): ${prompt}\n• 출력(Output): ${output}\n• 추론(Thinking): ${thoughts}\n• 사용 모델: ${model}`;
@@ -11840,7 +11840,7 @@ function selectDisambiguatedLocation(selectedLoc) {
     const promptTokens = (meta.promptTokenCount || 0).toLocaleString();
     const outputTokens = (meta.candidatesTokenCount || 0).toLocaleString();
     const thoughtsTokens = (meta.thoughtsTokenCount || 0).toLocaleString();
-    const modelName = usedModel || 'gemini-3.7-flash';
+    const modelName = usedModel || 'gemini-3.6-flash';
     msg += `\n\n⚡ [AI 소비 토큰]: 총 ${totalTokens} 토큰\n(입력: ${promptTokens} / 출력: ${outputTokens} / 추론: ${thoughtsTokens} · ${modelName})`;
     updateAiTokenPill(usageMetadata, usedModel);
   }
@@ -12423,7 +12423,7 @@ function onHandwrittenExtracted(data) {
       const promptTokens = (meta.promptTokenCount || 0).toLocaleString();
       const outputTokens = (meta.candidatesTokenCount || 0).toLocaleString();
       const thoughtTokens = meta.thoughtsTokenCount ? meta.thoughtsTokenCount.toLocaleString() : null;
-      const modelName = data.usedModel || 'gemini-3.7-flash';
+      const modelName = data.usedModel || 'gemini-3.6-flash';
       let detail = `입력: ${promptTokens} / 출력: ${outputTokens}`;
       if (thoughtTokens) {
         detail += ` / 추론: ${thoughtTokens}`;

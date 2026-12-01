@@ -270,14 +270,14 @@ export default async function handler(req, res) {
     const cleanQuestion = question.trim()
 
     // 2. Gemini 호출 (Fast Intent & Query Generator with thinking_budget: 0)
-    const models = ['gemini-3.7-flash', 'gemini-3.8-flash', 'gemini-2.5-flash']
+    const models = ['gemini-3.6-flash', 'gemini-3.5-flash', 'gemini-3.8-flash']
     let lastError = null
     let aiParsed = null
     let usedModel = null
     let usageMeta = null
 
     for (const model of models) {
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`
       const payload = {
         contents: [
           {
@@ -300,7 +300,7 @@ export default async function handler(req, res) {
       try {
         const resp = await fetchWithTimeout(url, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
           body: JSON.stringify(payload)
         }, MODEL_TIMEOUT_MS)
 

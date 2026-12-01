@@ -5,7 +5,7 @@
 // Gemini 쿼터 보호를 위해 WMS 로그인 세션을 확인하고, 모델 호출마다 시간 상한을 둔다.
 
 const MAX_IMAGE_BASE64_CHARS = 6 * 1024 * 1024
-const MODEL_TIMEOUT_MS = 25000
+const MODEL_TIMEOUT_MS = 20000
 const SESSION_CHECK_TIMEOUT_MS = 5000
 const CATALOG_TIMEOUT_MS = 5000
 // 최근 품번 목록은 자주 바뀌지 않으므로 1시간 캐시한다(목록에 없는 품번도 화면 매칭은 전체 카탈로그로 함).
@@ -196,7 +196,8 @@ ${codes.join(', ')}`
 //  - 없는 모델(404)은 이 인스턴스에서 1시간 동안 건너뛴다(매 요청마다 왕복 낭비 방지).
 //  - 한도 초과(429)·서버 오류(5xx)·시간 초과·빈 응답·JSON 깨짐은 다음 모델로 넘어간다.
 // ---------------------------------------------------------------------------
-const DEFAULT_MODELS = ['gemini-3.7-flash', 'gemini-3.8-flash', 'gemini-2.5-flash']
+// gemini-3.7-flash는 Google 지원 중단/라우팅 지연, gemini-2.5-flash는 404 종료로 제외.
+const DEFAULT_MODELS = ['gemini-3.6-flash', 'gemini-3.5-flash', 'gemini-3.8-flash']
 const MISSING_MODEL_SKIP_MS = 60 * 60 * 1000
 const MIN_ATTEMPT_MS = 3000
 const missingModels = new Map() // model -> 다시 시도해도 되는 시각
