@@ -5146,7 +5146,7 @@ function filterItems(searchText) {
           ${isAliasMatch ? `<span style="font-size:7pt; background:#eff6ff; color:#1d4ed8; padding:1px 4px; border-radius:3px; font-weight:600; border: 1px solid #bfdbfe;">🏷️ 별명(${escapeHtml(aliasInfo.rawAlias)})</span>` : ''}
         </div>
         <div style="font-size:7.8pt; color:#64748b; flex:none; text-align:right;">
-          ${currentType === 'out' ? '가용' : '재고'}${whTag}: ${stockHtml} <span style="color:#94a3b8;">(${item.boxContent}入)</span>
+          ${vs.isInSource ? '출발창고' : (currentType === 'out' ? '가용' : '재고')}${whTag}: ${stockHtml} <span style="color:#94a3b8;">(${item.boxContent}入)</span>
         </div>
       `;
       li.onclick = () => selectItem(item.name, item.color, item.boxContent);
@@ -5918,7 +5918,8 @@ function updateTable() {
   // 출고입력은 출발창고 재고 기준. 서브창고 재고를 아직 못 불러왔으면 MAIN 수치로 오표시/오경고하지 않도록 비워 둔다.
   const stockList = currentType === 'adj'
     ? getAdjStockSource()
-    : (currentType === 'out' ? (zoneMode ? stockDataCache : (isViewWarehouseStockLoaded() ? getAdjStockSource() : null)) : stockDataCache);
+    : (currentType === 'out' ? (zoneMode ? stockDataCache : (isViewWarehouseStockLoaded() ? getAdjStockSource() : null))
+      : (getInSourceWarehouse() ? getInSourceStockList() : stockDataCache));
   let stockExactMap = null;
   let stockCleanMap = null;
   let stockSurtidoMap = null;
@@ -15676,7 +15677,65 @@ function getViewStockSource() {
 // 품목 하나의 표시용 재고. 서브창고 재고를 아직 못 불러왔으면 MAIN 수치를 대신 보여주지 않고 pending으로 알린다.
 // 출고 탭에서는 출고 검사(checkItemAndStock)와 같은 가용재고를 보여준다:
 // 실재고 − (서브창고) MAIN행 열린 발주 − 출고 보류(모든 기기) − 이 장바구니에 이미 담은 수량.
+// 입고 화면에서 입고처가 서브창고 지점(예: IKEA)이면 서버가 그 창고 재고를 빼서 받는다(서브창고 입고확정).
+// 이때 품명 목록에는 도착창고(MAIN) 재고가 아니라 빠져나갈 출발창고 재고를 보여준다.
+let inSourceStock = { code: null, map: null, loadedAt: 0, loading: null };
+
+function getInSourceWarehouse() {
+  if (currentType !== 'in') return null;
+  const locEl = document.getElementById('location');
+  const loc = (locEl && locEl.value) || '';
+  const code = loc ? getBranchCodeFromLocation(loc) : null;
+  return code && code !== 'MAIN' ? code : null;
+}
+
+function refreshInSourceStock(code) {
+  if (!code || inSourceStock.loading === code) return;
+  inSourceStock.loading = code;
+  callServer('getWarehouseStockList', [code], {
+    key: 'inSourceStock',
+    mode: 'latest',
+    onSuccess: res => {
+      inSourceStock.loading = null;
+      if (!res || res.warehouse !== code) return;
+      inSourceStock = { code, map: new Map((res.items || []).map(it => [it.key, it])), loadedAt: Date.now(), loading: null };
+      updateTable();
+      rerenderOpenItemDropdown();
+    },
+    onError: err => {
+      inSourceStock.loading = null;
+      console.warn('[refreshInSourceStock] 출발창고 재고 로딩 실패:', err);
+    }
+  });
+}
+
+// 입고 장바구니 표의 "(상자+낱개)"도 출발 서브창고 재고로 보여준다. 아직 못 불러왔으면 MAIN 수치 대신 비워 둔다(null).
+let inSourceListMemo = { base: null, map: null, list: null };
+function getInSourceStockList() {
+  const code = getInSourceWarehouse();
+  if (!code) return stockDataCache;
+  const fresh = inSourceStock.code === code && inSourceStock.map;
+  if (!fresh || Date.now() - inSourceStock.loadedAt > 30000) refreshInSourceStock(code);
+  if (!fresh) return null;
+  if (inSourceListMemo.base === stockDataCache && inSourceListMemo.map === inSourceStock.map) return inSourceListMemo.list;
+  const map = inSourceStock.map;
+  const list = (stockDataCache || []).map(it => {
+    const w = map.get(it.key);
+    return { ...it, stockBox: w ? w.stockBox : 0, stockIndividual: w ? w.stockIndividual : 0 };
+  });
+  inSourceListMemo = { base: stockDataCache, map, list };
+  return list;
+}
+
 function getViewStock(item) {
+  const inSrc = getInSourceWarehouse();
+  if (inSrc) {
+    const fresh = inSourceStock.code === inSrc && inSourceStock.map;
+    if (!fresh || Date.now() - inSourceStock.loadedAt > 30000) refreshInSourceStock(inSrc);
+    if (!fresh) return { box: 0, indiv: 0, pending: true, code: inSrc, isInSource: true };
+    const w = inSourceStock.map.get(item.key);
+    return { box: w ? w.stockBox : 0, indiv: w ? w.stockIndividual : 0, pending: false, code: inSrc, isInSource: true };
+  }
   const code = getAdjWarehouse();
   // 센트로 구역 출고: 구역 창고들의 가용재고 합(창고별 재고를 다 불러오기 전에는 pending)
   if (isZoneOutMode()) {
