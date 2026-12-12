@@ -245,6 +245,7 @@ export const serverMethods = {
       freshIdCache.set(key, row.item_id)
 
       return {
+        itemId: row.item_id,
         name: name,
         color: color,
         stockBox: Number(row.main_box_qty || 0),
@@ -3082,13 +3083,21 @@ export const serverMethods = {
     } else {
       itemQuery = itemQuery.ilike('item_name', `%${rawId}%`)
     }
-    const { data: matchedItems, error: itemErr } = await itemQuery.limit(5)
+    // 이름으로 찾을 때는 같은 품명의 다른 색상·비슷한 품명(P-160 → P-1600)이 함께 걸린다. 순서 없이 첫 행을
+    // 고르면 고른 색상과 다른 품목(예: 항상 NEGRO)이 열리므로, 화면은 가능하면 품목 id로 조회하고, 이름일 때는
+    // 품명이 정확히 같은 품목을 먼저 고른다(같은 품명이 여러 색상이면 활성 품목·색상 이름 순으로 고정).
+    const { data: matchedItems, error: itemErr } = await itemQuery
+      .order('is_active', { ascending: false })
+      .order('item_name', { ascending: true })
+      .order('color', { ascending: true })
+      .limit(isUuid ? 1 : 200)
     if (itemErr) throw itemErr
     if (!matchedItems || matchedItems.length === 0) {
       return { success: false, message: `상품을 찾을 수 없습니다: ${rawId}` }
     }
 
-    const item = matchedItems[0]
+    const wanted = rawId.toUpperCase()
+    const item = matchedItems.find(it => String(it.item_name || '').trim().toUpperCase() === wanted) || matchedItems[0]
 
     // 2. 본사 재고 및 외부창고 재고 병렬 조회 + 전표 총 건수
     const [effStockRes, whStockRes, countRes] = await Promise.all([

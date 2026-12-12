@@ -202,7 +202,7 @@ function renderCatalogRow(it) {
   if (dupN > 1) badges.push(`<span class="catalog-badge" style="background:#fef3c7; color:#92400e;" title="표기만 다른 같은 품명·색상이 ${dupN}개 있습니다">중복의심 ${dupN}</span>`);
   blockers.forEach(b => badges.push(`<span class="catalog-badge" style="background:#f1f5f9; color:#475569;">${escapeHtml(CATALOG_BLOCKER_TEXT[b] || b)}</span>`));
 
-  const ledgerBtn = `<button type="button" onclick="openCatalogLedger(${jsArg(it.name)})" title="수불원장 보기" style="border:none; background:none; cursor:pointer; padding:0 2px; font-size:9pt;">📜</button>`;
+  const ledgerBtn = `<button type="button" onclick="openCatalogLedger(${jsArg(it.id || it.name)})" title="수불원장 보기" style="border:none; background:none; cursor:pointer; padding:0 2px; font-size:9pt;">📜</button>`;
 
   return `
     <tr style="${checked ? 'background:#eff6ff;' : ''} ${it.active ? '' : 'color:#94a3b8;'}">
