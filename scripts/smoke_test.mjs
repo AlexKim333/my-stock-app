@@ -690,6 +690,22 @@ async function main() {
     await assertBoth(0, 0, '정리 후')
   })
 
+  // 전표 수정은 중간 단계(기존 전표 취소)가 아니라 최종 순증감으로 재고 부족을 판정해야 한다.
+  await step('TEST 5-E1: 이미 출고된 입고 전표 수정 — 최종 재고가 0 이상이면 허용, 음수면 거절', async () => {
+    const inb = await processTx(db, { txType: 'INBOUND', warehouse: 'MAIN', items: [line(null, 5)] })
+    const out = await processTx(db, { txType: 'OUTBOUND', warehouse: 'MAIN', items: [line(null, 3)] })
+    await assertBoth(2, 0, '입고 5 · 출고 3 후')
+    await editInvoice(inb.invoice_no, 'INBOUND', [line(null, 5)])
+    await assertBoth(2, 0, '수량 변경 없는 수정 후')
+    await editInvoice(inb.invoice_no, 'INBOUND', [line(null, 3)])
+    await assertBoth(0, 0, '입고 5→3 수정 후')
+    await expectFailure(() => editInvoice(inb.invoice_no, 'INBOUND', [line(null, 2)]), /재고 부족/, '출고량보다 적은 입고로 수정')
+    await assertBoth(0, 0, '실패한 시도 후')
+    await editInvoice(out.invoice_no, 'OUTBOUND', [])
+    await editInvoice(inb.invoice_no, 'INBOUND', [])
+    await assertBoth(0, 0, '정리 후')
+  })
+
   let adjustInvoice
   await step('TEST 6: 재고조정(ADJUST) — MAIN을 7상자로 치환', async () => {
     const { data, error } = await db.rpc('rpc_adjust_stock', {
