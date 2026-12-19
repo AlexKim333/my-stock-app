@@ -16,6 +16,7 @@
     "smoke": "node scripts/smoke_test.mjs && node scripts/cleanup_smoke.mjs --soft",
     "smoke:run": "node scripts/smoke_test.mjs",
     "smoke:clean": "node scripts/cleanup_smoke.mjs",
+    "smoke:inbound-db": "node scripts/check_inbound_holds.mjs",
     "update-types": "npx supabase gen types typescript --project-id xfxmodlrczofwylyedjh > src/types/supabase.ts",
     "sync-db": "npm run update-types",
     "test:zone": "node scripts/test_zone_allocation.mjs"
