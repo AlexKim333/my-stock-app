@@ -96,6 +96,27 @@ function main() {
     if (regs.length) console.log(`✅ 테스트 품목 이전 등록 기록 ${regs.length}건을 지웠습니다.`)
   }
 
+  // 입고 보류(주문서) 테스트가 남긴 보류와 발주(완료·취소 기록 포함)도 지운다. 테스트 품목만 담긴 보류만 대상이다.
+  if (dryRun) {
+    console.log('(dry-run) 테스트 품목만 담긴 입고 보류와 테스트 품목 발주도 삭제 대상입니다.')
+  } else {
+    const holds = runSql(`
+      DELETE FROM inbound_holds h
+      WHERE jsonb_array_length(h.records) > 0
+        AND NOT EXISTS (
+          SELECT 1 FROM jsonb_array_elements(h.records) r WHERE r->>'itemName' IS DISTINCT FROM '${TEST_ITEM_NAME}'
+        )
+      RETURNING h.id
+    `)
+    const orders = runSql(`
+      DELETE FROM pending_orders po
+      USING items i
+      WHERE i.id = po.item_id AND ${itemFilter}
+      RETURNING po.id
+    `)
+    if (holds.length || orders.length) console.log(`✅ 테스트 입고 보류 ${holds.length}건 · 발주 ${orders.length}건을 지웠습니다.`)
+  }
+
   const summary = runSql(`
     SELECT count(*)::int AS total,
            count(*) FILTER (WHERE t.memo LIKE '${SMOKE_MEMO_PREFIX}%')::int AS smoke

@@ -581,6 +581,77 @@ async function main() {
     assertEqual(sub.box_qty, 0, `${TEST_WAREHOUSE_CODE} 박스재고`)
   })
 
+  // 입고 보류(주문서)별 발주: 같은 창고의 주문서 A·B가 서로의 발주를 건드리지 않아야 한다.
+  // 만든 전표는 끝에서 빈 수정으로 지우고, 보류는 삭제해 발주를 취소한다(정리 스크립트는 남은 것도 지운다).
+  const saveInHold = (qty, replace) => db.rpc('rpc_save_inbound_hold', {
+    p_replace: replace || [],
+    p_source_warehouse: TEST_WAREHOUSE_CODE,
+    p_target_warehouse: 'MAIN',
+    p_partner: TEST_WAREHOUSE_CODE,
+    p_admin: MEMBER_NAME,
+    p_hold_date: '',
+    p_created_label: '스모크테스트',
+    p_records: [{ itemName: TEST_ITEM_NAME, color: TEST_ITEM_COLOR, boxContent: TEST_ITEM_PACK, boxQty: qty, individualQty: 0 }],
+    p_items: [{ item_id: itemId, box_qty: qty, unit_qty: 0 }],
+    p_idempotency_key: randomUUID()
+  }).then(({ data, error }) => { if (error) throw error; return data })
+  const loadInHold = h => db.rpc('rpc_load_inbound_hold', { p_id: h.id, p_version: h.version })
+    .then(({ data, error }) => { if (error) throw error; return data })
+  const inHoldOrderBoxes = async id => {
+    const { data, error } = await db.rpc('rpc_list_inbound_holds')
+    if (error) throw error
+    const h = (data || []).find(x => x.id === id)
+    if (!h) return null
+    return (h.orders || []).reduce((s, o) => s + Number(o.units || 0), 0) / TEST_ITEM_PACK
+  }
+  const receiveFromSub = (boxes, holdRefs) => processTx(db, {
+    txType: 'INBOUND', warehouse: 'MAIN', pendingFromWarehouse: TEST_WAREHOUSE_CODE,
+    items: [{ item_id: itemId, box_qty: boxes, unit_qty: 0 }], holdRefs: holdRefs || null
+  })
+  const inHoldInvoices = []
+  let inHoldA
+  let inHoldB
+
+  await step(`TEST 5-I1: 입고 보류(주문서) A 2상자 · B 3상자 — 각자 발주, 재보류로 A만 1상자로 줄임`, async () => {
+    inHoldInvoices.push((await processTx(db, { txType: 'INBOUND', warehouse: TEST_WAREHOUSE_CODE, items: [{ item_id: itemId, box_qty: 6, unit_qty: 0 }] })).invoice_no)
+    inHoldA = await saveInHold(2)
+    inHoldB = await saveInHold(3)
+    await expectFailure(() => saveInHold(2), /가용재고 부족/, '가용재고(6-2-3=1)를 넘는 새 주문서')
+    const loadedA = await loadInHold(inHoldA)
+    await expectFailure(() => saveInHold(1, [{ id: inHoldA.id, version: inHoldA.version }]), /두 번 처리되지 않도록/, '옛 version 재보류')
+    inHoldA = await saveInHold(1, [{ id: loadedA.id, version: loadedA.version }])
+    assertEqual(await inHoldOrderBoxes(inHoldA.id), 1, '주문서 A 발주(상자)')
+    assertEqual(await inHoldOrderBoxes(inHoldB.id), 3, '주문서 B 발주(상자)')
+  })
+
+  await step(`TEST 5-I2: 주문서 B를 불러와 2상자만 입고 — B 발주만 완료, 남은 1상자는 취소, A는 그대로`, async () => {
+    const loadedB = await loadInHold(inHoldB)
+    const res = await receiveFromSub(2, [{ id: loadedB.id, version: loadedB.version }])
+    inHoldInvoices.push(res.invoice_no)
+    assertEqual(res.consumed_holds, 1, '소진된 주문서 수')
+    if (!(Number(res.cancelled_orders) > 0)) throw new Error(`남은 발주 취소 건수: ${res.cancelled_orders}`)
+    assertEqual(await inHoldOrderBoxes(inHoldB.id), null, '주문서 B (입고 후 삭제됨)')
+    assertEqual(await inHoldOrderBoxes(inHoldA.id), 1, '주문서 A 발주(상자) — 그대로')
+    assertEqual((await readStock(db, itemId, TEST_WAREHOUSE_CODE)).box_qty, 4, `${TEST_WAREHOUSE_CODE} 박스재고`)
+  })
+
+  await step(`TEST 5-I3: 주문서 없이 지점 입고 — A 예약분(1)은 못 쓰고(4상자 거절), 3상자는 허용 · A 발주 그대로`, async () => {
+    await expectFailure(() => receiveFromSub(4), /발주 초과분/, '다른 주문서 예약을 쓰는 입고')
+    inHoldInvoices.push((await receiveFromSub(3)).invoice_no)
+    assertEqual(await inHoldOrderBoxes(inHoldA.id), 1, '주문서 A 발주(상자) — 그대로')
+    assertEqual((await readStock(db, itemId, TEST_WAREHOUSE_CODE)).box_qty, 1, `${TEST_WAREHOUSE_CODE} 박스재고`)
+  })
+
+  await step(`TEST 5-I4: 주문서 A 삭제 — A 발주만 취소 · 전표 정리 후 재고 0`, async () => {
+    const { data, error } = await db.rpc('rpc_delete_inbound_hold', { p_id: inHoldA.id, p_version: inHoldA.version })
+    if (error) throw error
+    if (!(Number(data.cancelled_orders) > 0)) throw new Error(`취소된 발주: ${JSON.stringify(data)}`)
+    assertEqual(await inHoldOrderBoxes(inHoldA.id), null, '주문서 A (삭제됨)')
+    for (const inv of inHoldInvoices.slice().reverse()) await deleteInvoice(inv, 'INBOUND')
+    assertEqual((await readStock(db, itemId, TEST_WAREHOUSE_CODE)).box_qty, 0, `${TEST_WAREHOUSE_CODE} 박스재고 (정리 후)`)
+    assertEqual((await readStock(db, itemId, 'MAIN')).box_qty, 0, 'MAIN 박스재고 (정리 후)')
+  })
+
   // 센트로 구역 줄별 출고창고: 한 출고 전표에 MAIN과 같은 구역 서브창고(SMOKETEST도 CENTRO 구역) 물건이 섞인다.
   // 수정·반품·보류도 줄마다 자기 창고로 처리돼야 한다. 수정 전표는 메모가 '[전표수정]'으로 바뀌어 정리 스크립트가
   // 못 지우므로, 마지막에 반품·출고 전표를 빈 수정으로 지워 행을 남기지 않는다.

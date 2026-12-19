@@ -893,8 +893,9 @@ export const serverMethods = {
   /**
    * 10. 올인원 원자적 입출고 처리 (rpc_process_transaction)
    */
-  async processInForm(tableData, admin) {
-    return this.processForm(tableData, 'in', admin)
+  // opts.holdRefs: 장바구니로 불러온 입고 보류(주문서) [{id, version}] — 그 주문서의 발주만 완료되고, 남은 발주는 취소된다.
+  async processInForm(tableData, admin, opts) {
+    return this.processForm(tableData, 'in', admin, opts)
   },
 
   // opts.holdRefs: 장바구니로 불러온 출고 보류 [{id, version}] — 같은 트랜잭션에서 소진된다.
@@ -1025,7 +1026,7 @@ export const serverMethods = {
       itemId: itemsPayload[idx]?.item_id, name: up.name, color: up.color, boxContent: up.boxContent
     })))
 
-    const holdRefs = mode === 'out' && opts && Array.isArray(opts.holdRefs)
+    const holdRefs = (mode === 'out' || mode === 'in') && opts && Array.isArray(opts.holdRefs)
       ? opts.holdRefs.filter(ref => ref && ref.id).map(ref => ({ id: ref.id, version: Number(ref.version) }))
       : []
 
@@ -1928,9 +1929,10 @@ export const serverMethods = {
   },
 
   /**
-   * 15. 8대 서브창고 발주 드래프트 일괄 전송 (submitSubWarehouseOrderDrafts)
+   * 15. 외부창고 주문서 작성 → 창고별 입고 보류(주문서) + 그 보류에 묶인 발주 등록 (submitSubWarehouseOrderDrafts)
+   * holdsMeta: { [창고]: { records, holdDate, createdLabel, admin } } — 보류에 그대로 저장될 장바구니 행
    */
-  async submitSubWarehouseOrderDrafts(byWarehouse, admin) {
+  async submitSubWarehouseOrderDrafts(byWarehouse, admin, holdsMeta) {
     if (!byWarehouse || Object.keys(byWarehouse).length === 0) {
       throw new Error('제출할 발주 목록이 없습니다.')
     }
@@ -1946,150 +1948,132 @@ export const serverMethods = {
         box_qty: Math.abs(Number(it.boxQty || it.box_qty || 0))
       }))
     }
-
-    const { data, error } = await supabase.rpc('rpc_submit_warehouse_order_drafts', {
-      p_by_warehouse: normalizedByWh,
-      p_admin: admin || 'ADMIN'
-    })
-
-    if (error) {
-      console.error('[SupabaseAdapter] submitSubWarehouseOrderDrafts 실패:', error)
-      throw new Error(error.message || '발주 드래프트 저장 실패')
-    }
-
-    return data || { success: true, count: 0 }
-  },
-
-  /**
-   * 15-1. 입고 보류 삭제 시 DB 발주(pending_orders) 취소 (cancelPendingInboundOrders)
-   * 보류 목록(localStorage)만 지우면 pending_orders(PENDING)가 남아 유효재고 pending_in 이 부풀려진다.
-   */
-  async cancelPendingInboundOrders(sourceWarehouse, records) {
-    const wh = String(sourceWarehouse || '').trim().toUpperCase()
-    if (!wh || wh === 'MAIN') throw new Error('취소할 발주의 출발(외부)창고를 알 수 없습니다.')
-
-    const items = []
-    for (const rec of (records || [])) {
-      // 보류에서 불러왔던 행은 발주 원본(품목/수량)이 기록돼 있다. 수정·재보류로 현재 수량이 달라졌어도
-      // DB 발주는 원본 기준이므로 원본을 우선 사용한다.
-      const src = rec.orderedItem || rec
-      const name = String(src.itemName || '').trim()
-      const color = String(src.color || 'SURTIDO').trim()
-      const boxContent = Number(src.boxContent || 1)
-      const hasOrdered = rec.orderedBoxQty !== undefined || rec.orderedUnitQty !== undefined
-      const boxQty = Math.abs(Number(hasOrdered ? rec.orderedBoxQty : rec.boxQty) || 0)
-      const unitQty = Math.abs(Number(hasOrdered ? rec.orderedUnitQty : rec.individualQty) || 0)
-      if (!name || (boxQty <= 0 && unitQty <= 0)) continue
-
-      const key = `${name}_${color}_${boxContent}`
-      let itemId = itemIdCache.get(key) || null
-      if (!itemId) {
-        const { data: found, error: findErr } = await supabase
-          .from('items')
-          .select('id')
-          .eq('item_name', name)
-          .eq('color', color)
-          .eq('box_packaging_qty', boxContent)
-          .limit(1)
-        if (findErr) throw findErr
-        itemId = found && found[0] ? found[0].id : null
-        if (itemId) itemIdCache.set(key, itemId)
+    const holds = {}
+    for (const wh of Object.keys(normalizedByWh)) {
+      const m = (holdsMeta && holdsMeta[wh]) || {}
+      holds[wh] = {
+        records: Array.isArray(m.records) ? m.records : [],
+        holdDate: m.holdDate || '',
+        createdLabel: m.createdLabel || new Date().toLocaleString(),
+        admin: m.admin || admin || ''
       }
-      // 마스터에 없는 품목이면 DB 발주도 없다. 건너뛴다.
-      if (itemId) items.push({ item_id: itemId, box_qty: boxQty, unit_qty: unitQty })
     }
 
-    if (items.length === 0) return { success: true, cancelled_units: 0, unmatched: [] }
-
-    // 응답만 유실돼 재시도해도 같은 취소가 두 번 반영되지 않도록 요청별 멱등 키를 보낸다(네트워크·타임아웃 오류일 때만 키 유지).
-    const fingerprint = JSON.stringify({ kind: 'cancel', wh, items })
-    const idemKey = takeIdempotencyKey('cancel_pending_inbound', fingerprint)
+    // 응답만 유실돼 재시도해도 같은 주문서가 두 번 등록되지 않도록 요청별 멱등 키를 보낸다.
+    const fingerprint = JSON.stringify({ kind: 'order_drafts', normalizedByWh })
+    const idemKey = takeIdempotencyKey('submit_order_drafts', fingerprint)
     let data
     try {
-      const res = await supabase.rpc('rpc_cancel_pending_inbound_orders', {
-        p_source_warehouse: wh,
-        p_items: items,
+      const res = await supabase.rpc('rpc_submit_order_drafts_as_holds', {
+        p_by_warehouse: normalizedByWh,
+        p_holds: holds,
         p_idempotency_key: idemKey
       })
       if (res.error) {
-        console.error('[SupabaseAdapter] cancelPendingInboundOrders 실패:', res.error)
-        throw new Error(res.error.message || '발주 취소에 실패했습니다.')
+        console.error('[SupabaseAdapter] submitSubWarehouseOrderDrafts 실패:', res.error)
+        throw new Error(res.error.message || '발주 등록 실패')
       }
       data = res.data
-      clearIdempotencyKey('cancel_pending_inbound')
+      clearIdempotencyKey('submit_order_drafts')
     } catch (err) {
-      if (!shouldKeepIdempotencyKey(err)) clearIdempotencyKey('cancel_pending_inbound')
+      if (!shouldKeepIdempotencyKey(err)) clearIdempotencyKey('submit_order_drafts')
       throw err
     }
-    return data || { success: true, cancelled_units: 0, unmatched: [] }
+    return data || { success: true, count: 0, holds: [] }
   },
 
   /**
-   * 15-2. 보류/장바구니 수정 내용을 DB 발주(pending_orders)에 반영 (adjustPendingInboundOrders)
-   * deltas: [{ itemName, color, boxContent, deltaUnits }]  deltaUnits < 0 이면 발주 감소·취소, > 0 이면 발주 추가(가용재고 검증)
-   * 재보류·제출·행 삭제 때 호출해 보류 목록과 매트릭스/유효재고를 항상 일치시킨다.
+   * 15-1. 입고 보류(주문서) — 서버 저장 · 모든 기기 공유 · 발주는 보류별로 묶임
+   * 보류의 발주(pending_orders.inbound_hold_id)는 그 보류를 저장·불러와 제출·삭제할 때만 바뀐다.
+   * 불러오면 version이 올라가, 예전에 불러간 장바구니의 제출·재보류는 서버가 거절한다(같은 주문서 이중 입고 방지).
    */
-  async adjustPendingInboundOrders(sourceWarehouse, deltas) {
-    const wh = String(sourceWarehouse || '').trim().toUpperCase()
-    if (!wh || wh === 'MAIN') throw new Error('조정할 발주의 출발(외부)창고를 알 수 없습니다.')
+  async listInboundHolds() {
+    const { data, error } = await supabase.rpc('rpc_list_inbound_holds')
+    if (error) throw new Error(error.message || '입고 보류 목록을 불러오지 못했습니다.')
+    return Array.isArray(data) ? data : []
+  },
 
+  // hold: { replace:[{id,version}], sourceWarehouse(발주 출발창고, 없으면 발주 없는 보류), targetWarehouse,
+  //         partner, admin, holdDate, createdLabel, records }
+  async saveInboundHold(hold) {
+    const h = hold || {}
+    const records = Array.isArray(h.records) ? h.records : []
+    const src = String(h.sourceWarehouse || '').trim().toUpperCase()
+    const target = String(h.targetWarehouse || 'MAIN').trim().toUpperCase() || 'MAIN'
+
+    // 발주로 잡을 수량: 장바구니 전체(품목별). 발주 없는 보류면 비워 보낸다.
     const items = []
-    for (const d of (deltas || [])) {
-      const name = String(d.itemName || '').trim()
-      const color = String(d.color || 'SURTIDO').trim()
-      const boxContent = Number(d.boxContent || 1)
-      const deltaUnits = Math.trunc(Number(d.deltaUnits) || 0)
-      if (!name || deltaUnits === 0) continue
+    if (src && src !== 'MAIN' && src !== target) {
+      for (const r of records) {
+        const name = String(r.itemName || '').trim()
+        const color = String(r.color || 'SURTIDO').trim()
+        const boxContent = Number(r.boxContent || 1)
+        const boxQty = Math.abs(Number(r.boxQty || 0))
+        const unitQty = Math.abs(Number(r.individualQty || 0))
+        if (!name || (boxQty === 0 && unitQty === 0)) continue
 
-      const key = `${name}_${color}_${boxContent}`
-      let itemId = itemIdCache.get(key) || null
-      if (!itemId) {
-        const { data: found, error: findErr } = await supabase
-          .from('items')
-          .select('id')
-          .eq('item_name', name)
-          .eq('color', color)
-          .eq('box_packaging_qty', boxContent)
-          .eq('is_active', true)
-          .limit(1)
-        if (findErr) throw findErr
-        itemId = found && found[0] ? found[0].id : null
-        if (itemId) itemIdCache.set(key, itemId)
+        const key = `${name}_${color}_${boxContent}`
+        let itemId = itemIdCache.get(key) || null
+        if (!itemId) {
+          const { data: found, error: findErr } = await supabase
+            .from('items')
+            .select('id')
+            .eq('item_name', name)
+            .eq('color', color)
+            .eq('box_packaging_qty', boxContent)
+            .eq('is_active', true)
+            .limit(1)
+          if (findErr) throw findErr
+          itemId = found && found[0] ? found[0].id : null
+          if (itemId) itemIdCache.set(key, itemId)
+        }
+        if (!itemId) throw new Error(`등록되지 않은 상품은 발주할 수 없습니다: ${name} (${color})`)
+        items.push({ item_id: itemId, box_qty: boxQty, unit_qty: unitQty })
       }
-      if (!itemId) {
-        // 마스터에 없는 품목: 줄이는 쪽은 DB 발주가 없으니 건너뛰고, 늘리는 쪽은 발주할 수 없다.
-        if (deltaUnits > 0) throw new Error(`등록되지 않은 상품은 발주에 추가할 수 없습니다: ${name} (${color})`)
-        continue
-      }
-      // 총 개수 변경량을 상자/낱개 부호 있는 쌍으로 나눈다 (서버가 현재 포장수량으로 환산)
-      const deltaBox = Math.trunc(deltaUnits / boxContent)
-      items.push({ item_id: itemId, delta_box: deltaBox, delta_unit: deltaUnits - deltaBox * boxContent })
+      await assertPackQtyUnchanged(records
+        .filter(r => String(r.itemName || '').trim())
+        .map(r => {
+          const key = `${String(r.itemName).trim()}_${String(r.color || 'SURTIDO').trim()}_${Number(r.boxContent || 1)}`
+          return { itemId: itemIdCache.get(key), name: String(r.itemName).trim(), color: String(r.color || 'SURTIDO').trim(), boxContent: Number(r.boxContent || 1) }
+        })
+        .filter(r => r.itemId))
     }
 
-    if (items.length === 0) return { success: true, cancelled_units: 0, added_units: 0, unmatched: [] }
-
-    // 응답만 유실돼 재시도해도 같은 조정이 두 번 반영되지 않도록 요청별 멱등 키를 보낸다(네트워크·타임아웃 오류일 때만 키 유지).
-    const fingerprint = JSON.stringify({ kind: 'adjust', wh, items })
-    const idemKey = takeIdempotencyKey('adjust_pending_inbound', fingerprint)
-    let data
+    const replace = Array.isArray(h.replace) ? h.replace.filter(r => r && r.id).map(r => ({ id: r.id, version: Number(r.version) })) : []
+    const fingerprint = JSON.stringify({ kind: 'save_inbound_hold', replace, src, target, items, n: records.length })
+    const idemKey = takeIdempotencyKey('save_inbound_hold', fingerprint)
     try {
-      const res = await supabase.rpc('rpc_adjust_pending_inbound_orders', {
-        p_source_warehouse: wh,
+      const { data, error } = await supabase.rpc('rpc_save_inbound_hold', {
+        p_replace: replace,
+        p_source_warehouse: src || null,
+        p_target_warehouse: target,
+        p_partner: h.partner || '',
+        p_admin: h.admin || '',
+        p_hold_date: h.holdDate || '',
+        p_created_label: h.createdLabel || '',
+        p_records: records,
         p_items: items,
-        p_admin: null,
         p_idempotency_key: idemKey
       })
-      if (res.error) {
-        console.error('[SupabaseAdapter] adjustPendingInboundOrders 실패:', res.error)
-        throw new Error(res.error.message || '발주 조정에 실패했습니다.')
-      }
-      data = res.data
-      clearIdempotencyKey('adjust_pending_inbound')
+      if (error) throw new Error(error.message || '입고 보류를 저장하지 못했습니다.')
+      clearIdempotencyKey('save_inbound_hold')
+      return data
     } catch (err) {
-      if (!shouldKeepIdempotencyKey(err)) clearIdempotencyKey('adjust_pending_inbound')
+      if (!shouldKeepIdempotencyKey(err)) clearIdempotencyKey('save_inbound_hold')
       throw err
     }
-    return data || { success: true, cancelled_units: 0, added_units: 0, unmatched: [] }
+  },
+
+  async loadInboundHold(id, version) {
+    const { data, error } = await supabase.rpc('rpc_load_inbound_hold', { p_id: id, p_version: Number(version) })
+    if (error) throw new Error(error.message || '입고 보류를 불러오지 못했습니다.')
+    return data
+  },
+
+  async deleteInboundHold(id, version) {
+    const { data, error } = await supabase.rpc('rpc_delete_inbound_hold', { p_id: id, p_version: Number(version) })
+    if (error) throw new Error(error.message || '입고 보류를 삭제하지 못했습니다.')
+    return data
   },
 
   /**
