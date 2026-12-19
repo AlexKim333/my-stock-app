@@ -1928,6 +1928,50 @@ export const serverMethods = {
   },
 
   /**
+   * 14-1. 열린 외부창고 발주(서브창고 → MAIN, PENDING/IN_TRANSIT) 합계 조회 (getOpenInboundOrders)
+   * 입고 보류 목록(이 기기 localStorage)이 DB 발주와 어긋났는지(다른 입고로 이미 소진·취소됨) 대조하는 데 쓴다.
+   * 같은 창고·품목의 열린 발주는 합계만 의미가 있으므로(입고확정은 오래된 발주부터 FIFO 소진) 낱개 합계로 돌려준다.
+   */
+  async getOpenInboundOrders() {
+    const rows = await fetchAllRows(() =>
+      supabase.from('pending_orders')
+        .select('item_id, from_warehouse, box_qty, unit_qty')
+        .eq('to_warehouse', 'MAIN')
+        .in('status', ['PENDING', 'IN_TRANSIT'])
+    )
+    const ids = [...new Set(rows.map(r => r.item_id).filter(Boolean))]
+    const itemMap = new Map()
+    for (let i = 0; i < ids.length; i += 200) {
+      const { data, error } = await supabase
+        .from('items')
+        .select('id, item_name, color, box_packaging_qty')
+        .in('id', ids.slice(i, i + 200))
+      if (error) throw error
+      ;(data || []).forEach(it => itemMap.set(it.id, it))
+    }
+    const agg = new Map()
+    rows.forEach(r => {
+      const it = itemMap.get(r.item_id)
+      const wh = String(r.from_warehouse || '').trim().toUpperCase()
+      if (!it || !wh) return
+      const pack = Math.max(1, Math.round(Number(it.box_packaging_qty || 1)))
+      const units = Number(r.box_qty || 0) * pack + Number(r.unit_qty || 0)
+      const key = `${wh}__${it.id}`
+      if (!agg.has(key)) {
+        agg.set(key, {
+          fromWarehouse: wh,
+          itemName: it.item_name,
+          color: it.color || 'SURTIDO',
+          boxContent: pack,
+          units: 0
+        })
+      }
+      agg.get(key).units += units
+    })
+    return { success: true, orders: [...agg.values()] }
+  },
+
+  /**
    * 15. 8대 서브창고 발주 드래프트 일괄 전송 (submitSubWarehouseOrderDrafts)
    */
   async submitSubWarehouseOrderDrafts(byWarehouse, admin) {

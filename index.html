@@ -2420,6 +2420,7 @@
               <button onclick="deletePending()">삭제</button>
               <button onclick="cancelPendingModal()">취소</button>
               <button onclick="printPendingWorkOrder()" title="선택한 보류 건을 작업지시서(ORDEN DE TRABAJO)로 인쇄">🖨️ 작업지시서</button>
+              <button id="pendingSyncBtn" onclick="syncPendingToOrders()" style="display: none;" title="이미 다른 입고로 들어왔거나 취소되어 DB 발주에 없는 수량을 이 보류에서 뺍니다">🔄 DB 발주에 맞추기</button>
             </div>
             <div class="detail-table">
               <table id="pendingDetailTable">
@@ -7144,9 +7145,10 @@ function formatUnitsAsBoxes(units, bc) {
 
 // baseRows: DB에 반영돼 있는 발주(발주 원본)를 가진 행들, targetRows: 최종 수량이 될 행들.
 // 발주에서 불러온 행이 하나도 없으면(일반 입고) null — DB 발주를 조정할 대상이 아니다.
-function computeOrderPlan(baseRows, targetRows) {
+// srcOverride: 발주 원본이 없는 장바구니를 그 외부창고 발주로 새로 등록할 때의 출발창고(전 행이 추가분이 된다).
+function computeOrderPlan(baseRows, targetRows, srcOverride) {
   if (currentType !== 'in') return null;
-  const first = (baseRows || []).map(getOrderedInfo).find(Boolean);
+  const first = (baseRows || []).map(getOrderedInfo).find(Boolean) || (srcOverride ? { src: srcOverride } : null);
   if (!first) return null;
   const slots = new Map();
   const slot = (name, color, bc) => {
@@ -7251,9 +7253,34 @@ function savePending() {
     return;
   }
   if (currentType === 'in') {
-    const plan = computeOrderPlan(records, records);
+    let plan = computeOrderPlan(records, records);
+    let asNewOrder = false;
+    if (!plan) {
+      // 입고처가 외부(서브)창고 지점인데 발주에서 불러온 행이 없는 장바구니(직접 입력)를 보류하는 경우:
+      // DB 발주가 없으면 주문서 작성(매트릭스)에 주문중으로 잡히지 않고, 그 창고 가용재고도 예약되지 않는다.
+      const locSel = document.getElementById('location');
+      const whSel = document.getElementById('warehouseSelect');
+      const branch = getBranchCodeFromLocation(locSel ? locSel.value : '');
+      const targetWh = String((whSel && whSel.value) || 'MAIN').toUpperCase();
+      if (branch && branch !== 'MAIN' && branch !== targetWh) {
+        if (confirm(
+          `🏢 입고처 [${branch}]는 외부(서브)창고입니다.\n\n` +
+          `이 보류를 [${branch}] 발주(입고 예정)로 등록하시겠습니까?\n\n` +
+          `[확인]: 발주로 등록 — 주문서 작성 매트릭스에 '주문중'으로 반영되고 ${branch} 가용재고에서 빠집니다(가용재고를 넘으면 보류되지 않음).\n` +
+          `[취소]: 발주 없이 보류만 할지 다시 묻습니다.`
+        )) {
+          plan = computeOrderPlan([], records, branch);
+          asNewOrder = true;
+        } else if (!confirm(
+          `발주 없이 보류만 저장하시겠습니까?\n\n` +
+          `⚠️ 이 경우 주문서 작성 매트릭스에 반영되지 않아, 같은 품목을 ${branch}에서 다시 발주할 수 있습니다.`
+        )) {
+          return;
+        }
+      }
+    }
     if (plan && plan.deltas.length > 0) {
-      if (!confirm(orderPlanMessage(plan, '보류'))) return;
+      if (!asNewOrder && !confirm(orderPlanMessage(plan, '보류'))) return;
       const snap = snapshotOrderRows(records);
       applyOrderPlan(plan,
         () => {
@@ -7433,8 +7460,187 @@ function showPendingModal() {
     });
     return;
   }
-  renderPendingModal(0, '');
+  renderPendingModal(0, currentType === 'in' ? '⏳ DB 발주(입고 예정)와 대조하는 중...' : '');
   modal.style.display = 'block';
+  if (currentType === 'in') {
+    refreshInHoldOpenOrders((ok, err) => {
+      if (modal.style.display !== 'block' || currentType !== 'in') return;
+      renderPendingModal(selectedPendingIndex >= 0 ? selectedPendingIndex : 0,
+        ok ? '' : `⚠️ DB 발주와 대조하지 못했습니다(${(err && err.message) || err}). 발주 잔량 없이 보여 줍니다.`);
+    });
+  }
+}
+
+/**
+ * 🔗 [입고 보류 ↔ DB 발주 대조]
+ * 입고 보류는 이 기기(localStorage)에만 있고, DB 발주(pending_orders)는 보류를 거치지 않은 입고(입고처 = 지점)로도
+ * 소진된다(오래된 발주부터 FIFO). 그래서 보류에 이미 입고된 수량이 남아 있을 수 있다.
+ * 같은 창고·품목의 열린 발주 합계를 최근 것부터(현재 장바구니 → 최근 보류 → 오래된 보류) 나눠 주고,
+ * 각 보류 행이 실제로 남아 있는 발주 수량(잔량)을 계산한다.
+ */
+let inHoldOpenOrders = null; // { orders: [{ fromWarehouse, itemName, color, boxContent, units }] }
+
+function refreshInHoldOpenOrders(onDone) {
+  const started = callServer('getOpenInboundOrders', [], {
+    key: 'getOpenInboundOrders',
+    mode: 'latest',
+    onSuccess: res => {
+      inHoldOpenOrders = { orders: (res && res.orders) || [] };
+      if (onDone) onDone(true);
+    },
+    onError: err => {
+      inHoldOpenOrders = null;
+      if (onDone) onDone(false, err);
+    }
+  });
+  if (!started && onDone) onDone(false, new Error('요청을 시작하지 못했습니다.'));
+}
+
+// 보류(또는 장바구니) 행 중 DB 발주로 잡혀 있는 행: [{ idx, src, key, units, bc }]
+// 발주 원본이 기록된 보류는 그 행만, 기록이 전혀 없는 옛 외부발주 보류는 전 행을 발주로 본다(삭제·불러오기와 같은 규칙).
+function inHoldOrderedRows(rows, hold) {
+  const list = rows || [];
+  const hasInfo = list.some(r => r && r.orderedItem);
+  const holdSrc = hold && (hold.isSubWarehouseOrder || hold.sourceWarehouse)
+    ? String(hold.sourceWarehouse || hold.location || '').trim().toUpperCase() : '';
+  const out = [];
+  list.forEach((r, idx) => {
+    if (!r) return;
+    if (hasInfo) {
+      const o = getOrderedInfo(r);
+      if (!o) return;
+      const bc = Number(o.item.boxContent) || 1;
+      out.push({ idx, src: o.src, key: orderedKey(o.item.itemName, o.item.color, bc), units: o.box * bc + o.unit, bc });
+    } else if (holdSrc && holdSrc !== 'MAIN') {
+      const bc = Number(r.boxContent) || 1;
+      const units = Math.abs(r.boxQty || 0) * bc + Math.abs(r.individualQty || 0);
+      if (units > 0) out.push({ idx, src: holdSrc, key: orderedKey(r.itemName, r.color, bc), units, bc });
+    }
+  });
+  return out;
+}
+
+// 반환: { byHold: [ [ {ordered, remain, bc} | null (행별) ] (보류별) ], loaded }
+function getInHoldReconcile(list) {
+  const holds = list || [];
+  if (!inHoldOpenOrders) return { byHold: holds.map(() => null), loaded: false };
+  const left = new Map();
+  inHoldOpenOrders.orders.forEach(o => {
+    const k = `${o.fromWarehouse}__${orderedKey(o.itemName, o.color, o.boxContent)}`;
+    left.set(k, (left.get(k) || 0) + Number(o.units || 0));
+  });
+  const claim = row => {
+    const k = `${row.src}__${row.key}`;
+    const avail = left.get(k) || 0;
+    const remain = Math.min(row.units, avail);
+    left.set(k, avail - remain);
+    return { ordered: row.units, remain, bc: row.bc };
+  };
+  // 현재 장바구니에 불러와 있는 발주가 가장 최근 것이다.
+  if (currentType === 'in' && Array.isArray(records)) inHoldOrderedRows(records, null).forEach(claim);
+  const byHold = holds.map(() => null);
+  for (let h = holds.length - 1; h >= 0; h--) {
+    const hold = holds[h];
+    const rows = (hold && hold.records) || [];
+    const res = rows.map(() => null);
+    inHoldOrderedRows(rows, hold).forEach(row => { res[row.idx] = claim(row); });
+    byHold[h] = res;
+  }
+  return { byHold, loaded: true };
+}
+
+// 보류 하나의 대조 상태: 'ok' | 'partial' | 'done' | null(발주 행 없음/미대조)
+function inHoldStatus(rowInfos) {
+  const infos = (rowInfos || []).filter(Boolean);
+  if (!infos.length) return null;
+  if (infos.every(i => i.remain === 0)) return 'done';
+  if (infos.some(i => i.remain < i.ordered)) return 'partial';
+  return 'ok';
+}
+
+function inHoldStaleRows(hold, rowInfos) {
+  return ((hold && hold.records) || []).map((r, i) => ({ r, i, info: rowInfos && rowInfos[i] }))
+    .filter(x => x.info && x.info.remain < x.info.ordered);
+}
+
+// 선택한 입고 보류에서 이미 입고(또는 취소)되어 DB 발주에 없는 수량을 뺀다. DB는 바꾸지 않는다.
+function syncPendingToOrders() {
+  if (isPendingOperating || currentType !== 'in') return;
+  if (selectedPendingIndex < 0) { alert('선택된 보류 데이터가 없습니다.'); return; }
+  if (!inHoldOpenOrders) { alert('DB 발주 정보를 아직 불러오지 못했습니다. 보류 목록을 닫았다가 다시 열어 주세요.'); return; }
+  const storageKey = typeConfig.in.pendingStorageKey;
+  const list = getPendingListFor('in');
+  const targetIndex = selectedPendingIndex;
+  const hold = list[targetIndex];
+  if (!hold) return;
+  const stale = inHoldStaleRows(hold, getInHoldReconcile(list).byHold[targetIndex]);
+  if (!stale.length) { alert('이 보류는 DB 발주(입고 예정)와 일치합니다. 맞출 것이 없습니다.'); return; }
+
+  const plan = stale.map(x => {
+    const bc = x.info.bc;
+    const cur = Math.abs(x.r.boxQty || 0) * bc + Math.abs(x.r.individualQty || 0);
+    const next = Math.max(0, cur - (x.info.ordered - x.info.remain));
+    return Object.assign({}, x, { bc, cur, next });
+  });
+  const lines = plan.map(p => `• ${p.r.itemName} (${p.r.color || 'SURTIDO'}): ${formatUnitsAsBoxes(p.cur, p.bc)} → ` +
+    (p.next > 0 ? formatUnitsAsBoxes(p.next, p.bc) : '0 (행 삭제)'));
+  if (!confirm(
+    `🔄 이 보류의 다음 수량은 DB 발주에 더 이상 없습니다(이미 다른 입고로 들어왔거나 취소됨).\n\n${lines.join('\n')}\n\n` +
+    `보류를 DB 발주에 맞춰 줄이시겠습니까? (DB 발주·재고는 바꾸지 않습니다)`
+  )) return;
+
+  let saved = [];
+  try { saved = JSON.parse(localStorage.getItem(storageKey) || '[]'); } catch (e) { saved = []; }
+  const same = p => p && p.createdAt === hold.createdAt && (p.location || '') === (hold.location || '');
+  const idx = same(saved[targetIndex]) ? targetIndex : saved.findIndex(same);
+  if (idx < 0) { alert('보류 목록이 이미 변경되었습니다. 목록을 다시 열어 확인하세요.'); return; }
+  const target = saved[idx];
+  const legacy = !(target.records || []).some(r => r && r.orderedItem);
+  const src = String(target.sourceWarehouse || target.location || '').trim().toUpperCase();
+  const byRow = new Map(plan.map(p => [p.i, p]));
+  const kept = [];
+  (target.records || []).forEach((r, i) => {
+    const p = byRow.get(i);
+    if (legacy && (!p || p.next > 0)) {
+      // 옛 보류: 전 행이 발주였으므로 이번에 발주 원본을 기록해 둔다.
+      const units = p ? p.next : Math.abs(r.boxQty || 0) * (Number(r.boxContent) || 1) + Math.abs(r.individualQty || 0);
+      const bc = Number(r.boxContent) || 1;
+      r.sourceWarehouse = src;
+      r.orderedItem = { itemName: String(r.itemName || '').trim(), color: r.color || 'SURTIDO', boxContent: bc };
+      r.orderedBoxQty = Math.floor(units / bc);
+      r.orderedUnitQty = units % bc;
+    }
+    if (!p) { kept.push(r); return; }
+    if (p.next <= 0) return;
+    r.boxQty = Math.floor(p.next / p.bc);
+    r.individualQty = p.next % p.bc;
+    if (!legacy) {
+      const ordNext = p.info.remain;
+      r.orderedBoxQty = Math.floor(ordNext / p.bc);
+      r.orderedUnitQty = ordNext % p.bc;
+      if (ordNext <= 0) clearOrderedInfo(r);
+    }
+    kept.push(r);
+  });
+  if (kept.length) {
+    target.records = kept;
+  } else {
+    saved.splice(idx, 1);
+  }
+  try {
+    localStorage.setItem(storageKey, JSON.stringify(saved));
+  } catch (e) {
+    alert('보류 데이터를 저장하지 못했습니다.');
+    return;
+  }
+  updatePendingCount();
+  if (getPendingListFor('in').length) {
+    renderPendingModal(kept.length ? idx : 0, '');
+  } else {
+    selectedPendingIndex = -1;
+    cancelPendingModal();
+  }
+  showAppToast(kept.length ? '✅ 보류를 DB 발주에 맞췄습니다.' : '✅ 전량 입고된 보류를 목록에서 정리했습니다.', 2500);
 }
 
 // 보류 목록 표 그리기. selectIndex >= 0 이면 그 행을 선택한다(목록이 그보다 짧으면 마지막 행).
@@ -7449,6 +7655,9 @@ function renderPendingModal(selectIndex, notice) {
   setPendingModalButtonsState(false);
   totalCountSpan.textContent = pendingList.length;
   const inCart = new Set(currentType === 'out' ? getCartHoldRefs().map(r => r.id) : []);
+  const reconcile = currentType === 'in' ? getInHoldReconcile(pendingList) : null;
+  const syncBtn = document.getElementById('pendingSyncBtn');
+  if (syncBtn) syncBtn.style.display = currentType === 'in' ? '' : 'none';
   let summaryHtml = notice
     ? `<tr><td colspan="5" style="text-align: center; color: #64748b; font-size: 8.5pt;">${escapeHtml(notice)}</td></tr>`
     : '';
@@ -7461,6 +7670,14 @@ function renderPendingModal(selectIndex, notice) {
       locBadge = escapeHtml(`🏢 ${pending.warehouse || 'MAIN'}`);
     } else {
       locBadge = escapeHtml(pending.location || '-');
+    }
+    if (reconcile && reconcile.loaded) {
+      const st = inHoldStatus(reconcile.byHold[idx]);
+      if (st === 'done') {
+        locBadge += ` <span title="이 보류의 발주 수량은 이미 다른 입고로 들어왔거나 취소되어 DB에 남아 있지 않습니다. [DB 발주에 맞추기]로 정리하세요." style="background: #fee2e2; color: #b91c1c; padding: 1px 6px; border-radius: 4px; font-size: 8pt; font-weight: 700;">⚠️ 이미 입고됨</span>`;
+      } else if (st === 'partial') {
+        locBadge += ` <span title="이 보류의 일부 수량은 이미 다른 입고로 들어왔거나 취소되어 DB 발주에 없습니다. [DB 발주에 맞추기]로 정리하세요." style="background: #fef3c7; color: #b45309; padding: 1px 6px; border-radius: 4px; font-size: 8pt; font-weight: 700;">⚠️ 일부 입고됨</span>`;
+      }
     }
     if (currentType === 'out') {
       const wh = String(pending.warehouse || 'MAIN').toUpperCase();
@@ -7488,7 +7705,8 @@ function renderPendingModal(selectIndex, notice) {
     `;
   });
   summaryBody.innerHTML = summaryHtml;
-  detailHeader.innerHTML = `<tr>${typeConfig[currentType].tableHeaders.map(h => `<th>${h}</th>`).join('')}</tr>`;
+  const headers = typeConfig[currentType].tableHeaders.concat(reconcile && reconcile.loaded ? ['발주 잔량'] : []);
+  detailHeader.innerHTML = `<tr>${headers.map(h => `<th>${h}</th>`).join('')}</tr>`;
   detailBody.innerHTML = '';
   selectedPendingIndex = -1;
   if (selectIndex >= 0 && pendingList.length > 0) {
@@ -7507,7 +7725,22 @@ function selectPending(index) {
   const detailBody = document.getElementById('pendingDetailBody');
   if (!detailBody) return;
   let html = '';
-  pendingList[index].records.forEach(rec => {
+  const reconcile = currentType === 'in' ? getInHoldReconcile(pendingList) : null;
+  const rowInfos = reconcile && reconcile.loaded ? (reconcile.byHold[index] || []) : null;
+  pendingList[index].records.forEach((rec, recIdx) => {
+    let remainCell = '';
+    if (rowInfos) {
+      const info = rowInfos[recIdx];
+      if (!info) {
+        remainCell = `<td style="text-align: center; color: #94a3b8; font-size: 8pt;" title="발주가 아닌 직접 입력 행">발주 아님</td>`;
+      } else if (info.remain >= info.ordered) {
+        remainCell = `<td style="text-align: center; color: #15803d; font-weight: 700;">${formatUnitsAsBoxes(info.remain, info.bc)}</td>`;
+      } else if (info.remain === 0) {
+        remainCell = `<td style="text-align: center; color: #b91c1c; font-weight: 800; background: #fef2f2;" title="이미 다른 입고로 들어왔거나 취소됨">0 (입고됨)</td>`;
+      } else {
+        remainCell = `<td style="text-align: center; color: #b45309; font-weight: 800; background: #fffbeb;" title="보류 ${formatUnitsAsBoxes(info.ordered, info.bc)} 중 ${formatUnitsAsBoxes(info.ordered - info.remain, info.bc)}은 이미 입고·취소됨">${formatUnitsAsBoxes(info.remain, info.bc)}</td>`;
+      }
+    }
     if (currentType === 'adj') {
       const isInc = rec.adjType === 'increment';
       html += `
@@ -7531,6 +7764,7 @@ function selectPending(index) {
         <td>${currentType === 'in' ? rec.individualQty : Math.abs(rec.individualQty || 0)}</td>
         <td>${rec.boxContent || ''}</td>
         <td style="text-align: center;">${(rec.matchRate !== undefined && rec.matchRate !== null) ? rec.matchRate + '%' : '100%'}</td>
+        ${remainCell}
       </tr>
     `;
   });
@@ -7571,6 +7805,19 @@ function loadPending() {
       `📂 이 보류는 ${pendingData.loadedBy}님이 이미 불러갔습니다.\n\n` +
       `여기서 불러오면 그쪽 장바구니는 이 보류로 제출·재보류할 수 없게 됩니다(같은 주문 이중 출고 방지).\n그래도 불러오시겠습니까?`
     )) return;
+  }
+
+  // 입고 보류에 이미 다른 입고로 들어온 수량이 남아 있으면 그대로 입고하면 이중 입고가 되므로 먼저 맞추도록 안내한다.
+  if (currentType === 'in' && inHoldOpenOrders) {
+    const stale = inHoldStaleRows(pendingData, getInHoldReconcile(pendingList).byHold[targetIndex]);
+    if (stale.length && confirm(
+      `⚠️ 이 보류의 ${stale.length}개 품목은 이미 다른 입고로 들어왔거나 취소되어 DB 발주에 남아 있지 않습니다.\n` +
+      `그대로 불러와 입고하면 이중 입고가 될 수 있습니다.\n\n` +
+      `[확인]: 먼저 보류를 DB 발주에 맞추기\n[취소]: 그대로 불러오기`
+    )) {
+      syncPendingToOrders();
+      return;
+    }
   }
 
   // 1. 기존 장바구니 품목 보호 분기
@@ -7922,7 +8169,27 @@ function deletePending() {
     // 발주 원본이 기록된 보류는 그 행만 취소한다(수동으로 추가한 행은 발주가 아니므로 다른 보류의 발주를 건드리지 않게).
     // 기록이 전혀 없는 옛 보류는 전 행이 발주였으므로 모두 취소 대상으로 본다.
     const allRows = target.records || [];
-    const cancelRows = allRows.some(r => r && r.orderedItem) ? allRows.filter(r => r && r.orderedItem) : allRows;
+    let cancelRows = allRows.some(r => r && r.orderedItem) ? allRows.filter(r => r && r.orderedItem) : allRows;
+    // DB 발주와 대조했다면, 이미 다른 입고로 소진된 수량은 취소하지 않는다(남은 다른 보류의 발주까지 취소되지 않게).
+    if (inHoldOpenOrders) {
+      const infos = getInHoldReconcile(getPendingListFor('in')).byHold[targetIndex] || [];
+      cancelRows = [];
+      allRows.forEach((r, i) => {
+        const info = infos[i];
+        if (!info || info.remain <= 0) return;
+        const c = JSON.parse(JSON.stringify(r));
+        if (!c.orderedItem) c.orderedItem = { itemName: String(c.itemName || '').trim(), color: c.color || 'SURTIDO', boxContent: info.bc };
+        c.orderedBoxQty = Math.floor(info.remain / info.bc);
+        c.orderedUnitQty = info.remain % info.bc;
+        cancelRows.push(c);
+      });
+      if (!cancelRows.length) {
+        isPendingOperating = false;
+        setPendingModalButtonsState(false);
+        finishDeletePending(storageKey, targetIndex, target, '\n\n(이 보류의 발주는 이미 모두 입고·취소되어 취소할 DB 발주가 없었습니다.)');
+        return;
+      }
+    }
     const started = callServer('cancelPendingInboundOrders', [cancelSrc, cancelRows], {
       key: 'cancelPendingInbound',
       onSuccess: function(res) {
@@ -7980,6 +8247,15 @@ function finishDeletePending(storageKey, targetIndex, target, extraMsg) {
 
   if (getPendingListFor(currentType).length > 0) {
     renderPendingModal(0, '');
+    // 삭제로 DB 발주가 취소됐을 수 있으니 대조 기준을 다시 받는다.
+    if (currentType === 'in') {
+      refreshInHoldOpenOrders(() => {
+        const modal = document.getElementById('pendingModal');
+        if (modal && modal.style.display === 'block' && currentType === 'in' && !isPendingOperating) {
+          renderPendingModal(selectedPendingIndex >= 0 ? selectedPendingIndex : 0, '');
+        }
+      });
+    }
   } else {
     selectedPendingIndex = -1;
     cancelPendingModal();
