@@ -13507,9 +13507,21 @@ function effectiveStockText(item) {
 }
 
 // 발주 수량 입력 창의 가용재고 문구: 실보유에서 발주진행·출고보류를 뺀 값
-function subWhAvailText(avail, gross, committed, held) {
+// 서브창고 발주 진행(주문중) 수량 표시: 낱개가 섞이면 "N상자 M개", 아니면 상자 수만.
+function subWhCommittedLabel(item, wh, short) {
+  const units = item && item.committedUnits ? Number(item.committedUnits[wh] || 0) : null;
+  const boxes = item && item.committedStocks ? Number(item.committedStocks[wh] || 0) : 0;
+  if (units === null) return String(boxes);
+  const bc = Math.max(1, Math.round(Number(item.boxContent) || 1));
+  const b = Math.floor(units / bc);
+  const u = units % bc;
+  if (!u) return String(b);
+  return short ? (b ? `${b}+${u}개` : `${u}개`) : (b ? `${b}상자 ${u}개` : `${u}개`);
+}
+
+function subWhAvailText(avail, gross, committed, held, committedLabel) {
   const parts = [];
-  if (committed > 0) parts.push(`발주진행 ${committed}`);
+  if (committed > 0) parts.push(`발주진행 ${committedLabel || committed}`);
   if (held > 0) parts.push(`출고보류 ${held}`);
   return parts.length ? `${avail} 상자 (실보유 ${gross} - ${parts.join(' - ')})` : `${avail} 상자`;
 }
@@ -13527,7 +13539,7 @@ function refreshOpenSubWhQtyModal() {
   const held = fresh.heldStocks ? (fresh.heldStocks[warehouse] || 0) : 0;
   if (availStock === currentSubWhTarget.availStock && committed === currentSubWhTarget.committed && held === (currentSubWhTarget.held || 0)) return;
   currentSubWhTarget = { item: fresh, warehouse, availStock, grossStock, committed, held };
-  document.getElementById('qtyModalAvailStock').textContent = `${subWhAvailText(availStock, grossStock, committed, held)} · 🔄 방금 갱신됨`;
+  document.getElementById('qtyModalAvailStock').textContent = `${subWhAvailText(availStock, grossStock, committed, held, subWhCommittedLabel(fresh, warehouse))} · 🔄 방금 갱신됨`;
   document.getElementById('qtyModalEffectiveStock').textContent = effectiveStockText(fresh);
   const qtyInput = document.getElementById('subWhQtyInput');
   if (qtyInput) qtyInput.max = availStock;
@@ -14740,7 +14752,7 @@ function appendSubWhCards() {
       const avail = item.stocks ? (item.stocks[wh] || 0) : 0;
       const committed = item.committedStocks ? (item.committedStocks[wh] || 0) : 0;
       const held = item.heldStocks ? (item.heldStocks[wh] || 0) : 0;
-      const tags = [committed > 0 ? `주문중 ${committed}` : '', held > 0 ? `보류 ${held}` : ''].filter(Boolean).join(' · ');
+      const tags = [committed > 0 ? `주문중 ${subWhCommittedLabel(item, wh)}` : '', held > 0 ? `보류 ${held}` : ''].filter(Boolean).join(' · ');
       if (avail > 0) {
         chips.push(`<span style="display: inline-block; padding: 3px 8px; border-radius: 4px; background: #ccfbf1; border: 1px solid #5eead4; color: #0f766e; font-weight: 700;">${escapeHtml(wh)} ${avail}${tags ? ` <span style="color: #c2410c; font-weight: 600;">(${tags})</span>` : ''}</span>`);
       } else if (committed > 0 || held > 0) {
@@ -14979,12 +14991,12 @@ function renderSubWhTable(items, cartKeyMap) {
       const draftedQty = draftMap[cellDraftKey] || 0;
 
       if (availStock > 0) {
-        const titleText = `${escapeHtml(wh)} 창고: 가용재고 ${availStock}상자${committed > 0 ? ` (실보유 ${grossStock}상자 - 발주진행 ${committed}상자)` : ''}`;
+        const titleText = `${escapeHtml(wh)} 창고: 가용재고 ${availStock}상자${committed > 0 ? ` (실보유 ${grossStock}상자 - 발주진행 ${subWhCommittedLabel(item, wh)}${/개$/.test(subWhCommittedLabel(item, wh)) ? '' : '상자'})` : ''}`;
         html += `
           <td style="padding: 3px 4px; text-align: center; border-right: 1px solid #e2e8f0;">
             <button type="button" onclick="onSubWhCellClick(${globalIdx}, '${escapeHtml(wh)}', ${availStock})" style="width: 100%; min-height: 28px; padding: 3px 2px; background: ${draftedQty > 0 ? '#dbeafe' : '#ccfbf1'}; border: 1.5px solid ${draftedQty > 0 ? '#3b82f6' : '#2dd4bf'}; border-radius: 4px; font-weight: 800; color: ${draftedQty > 0 ? '#1d4ed8' : '#0f766e'}; cursor: pointer; font-size: 8.3pt; transition: all 0.15s ease;" title="${titleText}">
               ${availStock}
-              ${committed > 0 ? `<div style="font-size: 6.8pt; color: #c2410c; font-weight: 700; margin-top: 1px; line-height: 1;">주문중:${committed}</div>` : ''}
+              ${committed > 0 ? `<div style="font-size: 6.8pt; color: #c2410c; font-weight: 700; margin-top: 1px; line-height: 1;">주문중:${subWhCommittedLabel(item, wh, true)}</div>` : ''}
               ${draftedQty > 0 ? `<div style="font-size: 7pt; color: #1e40af; font-weight: 900; margin-top: 1px; line-height: 1;">담김:${draftedQty}</div>` : ''}
             </button>
           </td>
@@ -14993,8 +15005,8 @@ function renderSubWhTable(items, cartKeyMap) {
         // 실재고는 있으나 전량 발주 진행 중인 경우 (가용 0)
         html += `
           <td style="padding: 3px 4px; text-align: center; border-right: 1px solid #f1f5f9;">
-            <div style="padding: 3px 2px; font-size: 7.3pt; color: #c2410c; font-weight: 800; background: #fff7ed; border-radius: 4px; border: 1px dashed #fdba74;" title="${escapeHtml(wh)} 창고: 실재고 ${grossStock}상자 전량 발주 진행 중 (가용 0상자)">
-              발주중:${committed}
+            <div style="padding: 3px 2px; font-size: 7.3pt; color: #c2410c; font-weight: 800; background: #fff7ed; border-radius: 4px; border: 1px dashed #fdba74;" title="${escapeHtml(wh)} 창고: 실재고 ${grossStock}상자 · 발주 진행 ${subWhCommittedLabel(item, wh)} (가용 0상자)">
+              발주중:${subWhCommittedLabel(item, wh, true)}
             </div>
           </td>
         `;
@@ -15028,7 +15040,7 @@ function onSubWhCellClick(itemIndex, warehouseName, availStock) {
   // 모달 데이터 채우기
   document.getElementById('qtyModalWarehouse').textContent = warehouseName;
   document.getElementById('qtyModalItemName').textContent = `${item.codigo} (${item.color})`;
-  document.getElementById('qtyModalAvailStock').textContent = subWhAvailText(availStock, grossStock, committed, held);
+  document.getElementById('qtyModalAvailStock').textContent = subWhAvailText(availStock, grossStock, committed, held, subWhCommittedLabel(item, warehouseName));
   document.getElementById('qtyModalEffectiveStock').textContent = effectiveStockText(item);
 
   // 기본 수량 세팅 (1상자)

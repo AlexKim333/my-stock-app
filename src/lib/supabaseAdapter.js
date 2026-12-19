@@ -1833,10 +1833,10 @@ export const serverMethods = {
       // view_effective_stocks는 숨김(비활성) 품목도 포함하므로 따로 받아 제외한다.
       fetchAllRows(() => supabase.from('items').select('id').eq('is_active', false)),
       fetchAllRows(() =>
-        supabase.from('inventory_stocks').select('warehouse_code, box_qty, item_id').in('warehouse_code', whList)
+        supabase.from('inventory_stocks').select('warehouse_code, box_qty, unit_qty, item_id').in('warehouse_code', whList)
       ),
       fetchAllRows(() =>
-        supabase.from('pending_orders').select('item_id, from_warehouse, box_qty').eq('to_warehouse', 'MAIN').in('status', ['PENDING', 'IN_TRANSIT'])
+        supabase.from('pending_orders').select('item_id, from_warehouse, box_qty, unit_qty').eq('to_warehouse', 'MAIN').in('status', ['PENDING', 'IN_TRANSIT'])
       ),
       supabase.rpc('rpc_outbound_hold_reservations')
     ])
@@ -1849,11 +1849,11 @@ export const serverMethods = {
       heldUnitsMap.set(k, (heldUnitsMap.get(k) || 0) + Number(h.units || 0))
     })
 
-    // 2. 품목 ID별 서브창고 재고 맵 구성
+    // 2. 품목 ID별 서브창고 재고 맵 구성 (상자·낱개 그대로 두고, 입수를 아는 4단계에서 낱개로 환산한다)
     const subMap = new Map()
     subStocks.forEach(row => {
       if (!subMap.has(row.item_id)) subMap.set(row.item_id, {})
-      subMap.get(row.item_id)[row.warehouse_code] = Number(row.box_qty || 0)
+      subMap.get(row.item_id)[row.warehouse_code] = { box: Number(row.box_qty || 0), unit: Number(row.unit_qty || 0) }
     })
 
     // 3. 품목 ID별 이동 중(In-Transit) 수량 맵 및 서브창고별 발주진행(Committed) 수량 맵 구성
@@ -1866,7 +1866,10 @@ export const serverMethods = {
       const fromWh = String(po.from_warehouse || '').toUpperCase().trim()
       if (fromWh) {
         const whKey = `${po.item_id}___${fromWh}`
-        subCommittedMap.set(whKey, (subCommittedMap.get(whKey) || 0) + bQty)
+        const cur = subCommittedMap.get(whKey) || { box: 0, unit: 0 }
+        cur.box += bQty
+        cur.unit += Number(po.unit_qty || 0)
+        subCommittedMap.set(whKey, cur)
       }
     })
 
@@ -1876,21 +1879,26 @@ export const serverMethods = {
       const sMap = subMap.get(row.item_id) || {}
       const stocks = {} // 가용재고 (실재고 - 발주진행수량)
       const grossStocks = {} // 장부상 실재고
-      const committedStocks = {} // 발주 진행 중(In-Transit / PENDING) 수량
+      const committedStocks = {} // 발주 진행 중(In-Transit / PENDING) 수량(상자, 낱개가 있으면 올림)
+      const committedUnits = {} // 발주 진행 중 수량(낱개 합계) — 화면에 "N상자 M개"로 보여 준다
       const heldStocks = {} // 출고 보류 예약 수량(상자, 올림)
       const pack = Math.max(1, Math.round(Number(row.box_packaging_qty || 1)))
       let totalSubStock = 0
 
       whList.forEach(wh => {
-        const gross = sMap[wh] || 0
-        const committed = subCommittedMap.get(`${row.item_id}___${wh}`) || 0
-        const held = Math.ceil((heldUnitsMap.get(`${row.item_id}___${wh}`) || 0) / pack)
-        const avail = Math.max(0, gross - committed - held)
+        // 서버 가용재고 검사와 같이 낱개로 계산한 뒤 상자로 내린다(낱개 발주·낱개 재고도 반영).
+        const g = sMap[wh] || { box: 0, unit: 0 }
+        const grossUnits = g.box * pack + g.unit
+        const c = subCommittedMap.get(`${row.item_id}___${wh}`) || { box: 0, unit: 0 }
+        const cUnits = c.box * pack + c.unit
+        const heldUnits = heldUnitsMap.get(`${row.item_id}___${wh}`) || 0
+        const avail = Math.max(0, Math.floor((grossUnits - cUnits - heldUnits) / pack))
 
         stocks[wh] = avail
-        grossStocks[wh] = gross
-        committedStocks[wh] = committed
-        heldStocks[wh] = held
+        grossStocks[wh] = Math.floor(grossUnits / pack)
+        committedStocks[wh] = Math.ceil(cUnits / pack)
+        committedUnits[wh] = cUnits
+        heldStocks[wh] = Math.ceil(heldUnits / pack)
         totalSubStock += avail
       })
 
@@ -1914,6 +1922,7 @@ export const serverMethods = {
         stocks: stocks,
         grossStocks: grossStocks,
         committedStocks: committedStocks,
+        committedUnits: committedUnits,
         heldStocks: heldStocks,
         totalSubStock: totalSubStock
       }
