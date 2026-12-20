@@ -6580,7 +6580,11 @@ function confirmSubmit() {
     if (confirmModalDiv) confirmModalDiv.style.display = 'none';
     return;
   }
-  if (currentType === 'in' && !confirmInboundOrderEffect()) return;
+  if (currentType === 'in') {
+    // 미입고분이 있으면 이월 확인창을 띄우고, 고른 결과(이월 또는 잔량 취소)로 제출한다.
+    confirmInboundOrderEffect(carryover => confirmSubmitCore(carryover ? { carryover } : null));
+    return;
+  }
   confirmSubmitCore();
 }
 
@@ -6592,8 +6596,10 @@ function inBranchSource(loc, target, refSrc) {
   return branch && branch !== 'MAIN' && branch !== target ? branch : null;
 }
 
-// 입고 제출 전 주문서 발주에 미치는 영향을 확인받는다. false면 제출하지 않는다.
-function confirmInboundOrderEffect() {
+// 입고 제출 전 주문서 발주에 미치는 영향을 확인받는다. 제출하면 proceed(carryover|null)를 부르고, 그만두면 부르지 않는다.
+// 불러온 주문서보다 적게(줄이거나 지운 줄) 입고하면 "미입고 물량을 다시 주문하시겠습니까?" 확인창을 띄운다.
+// 다시 주문을 고르면 그 수량이 새 주문서(입고 보류)로 이월된다 — 발주(예약)는 취소되지 않고 새 주문서로 옮겨진다.
+function confirmInboundOrderEffect(proceed) {
   const locEl = document.getElementById('location');
   const whSel = document.getElementById('warehouseSelect');
   const target = String((whSel && whSel.value) || 'MAIN').toUpperCase();
@@ -6605,46 +6611,203 @@ function confirmInboundOrderEffect() {
     const src = withOrders[0].src;
     if (branchSrc !== src) {
       alert(`⚠️ 불러온 주문서는 [${src}] 발주인데 입고처가 ${branchSrc ? '[' + branchSrc + ']' : '외부(서브)창고가 아닙니다'}.\n\n입고처를 [${src}] 지점으로 맞추거나, 다른 곳에서 받은 것이면 [보류]로 주문서를 다시 저장하세요.`);
-      return false;
+      return;
     }
-    const base = inOrderUnitsMap(withOrders.map(r => r.orders));
-    const cart = inCartUnitsMap(records);
-    const cancelLines = [];
-    const overLines = [];
-    new Set([...base.keys(), ...cart.keys()]).forEach(k => {
-      const o = base.get(k);
-      const c = cart.get(k);
-      const ou = o ? o.units : 0;
-      const cu = c ? c.units : 0;
-      const info = o || c;
-      if (cu < ou) cancelLines.push(`• ${info.name} (${info.color}): 발주 ${formatUnitsAsBoxes(ou, info.bc)} 중 ${formatUnitsAsBoxes(ou - cu, info.bc)} 취소`);
-      else if (cu > ou) overLines.push(`• ${info.name} (${info.color}): 발주보다 ${formatUnitsAsBoxes(cu - ou, info.bc)} 더 입고(${src} 가용재고에서)`);
-    });
-    if (!cancelLines.length && !overLines.length) return true;
-    return confirm(
-      `📦 [${src}] 주문서 입고\n\n입고 수량만큼 이 주문서의 발주가 완료됩니다.` +
-      (cancelLines.length ? `\n\n입고하지 않는 수량은 이 주문서 발주에서 취소됩니다(다시 주문하려면 새로 발주):\n${cancelLines.join('\n')}` : '') +
-      (overLines.length ? `\n\n${overLines.join('\n')}` : '') +
+    const plan = inShortfallPlan(inOrderUnitsMap(withOrders.map(r => r.orders)), withOrders, `${src} 가용재고에서`);
+    if (plan.shortLines.length) {
+      openInCarryoverDialog({ src, target, title: `[${src}] 주문서`, lines: plan.shortLines, overLines: plan.overLines, withOrders: true }, proceed);
+      return;
+    }
+    if (plan.overLines.length && !confirm(
+      `📦 [${src}] 주문서 입고\n\n입고 수량만큼 이 주문서의 발주가 완료됩니다.\n\n${plan.overLines.join('\n')}` +
       `\n\n(다른 주문서의 발주는 바뀌지 않습니다)\n\n제출하시겠습니까?`
-    );
+    )) return;
+    proceed(null);
+    return;
+  }
+
+  // 발주 없는 주문서: 주문서에 적힌 수량보다 적게 입고하면 같은 확인창(발주 없이 보류만 이월).
+  const withRecords = refs.filter(r => r && Array.isArray(r.records) && r.records.length);
+  if (withRecords.length) {
+    const plan = inShortfallPlan(inCartUnitsMap([].concat(...withRecords.map(r => r.records))), withRecords, null);
+    if (plan.shortLines.length) {
+      openInCarryoverDialog({ src: null, target, title: '주문서', lines: plan.shortLines, overLines: [], withOrders: false }, proceed);
+      return;
+    }
+    proceed(null);
+    return;
   }
 
   if (branchSrc && !refs.length) {
     const open = (inHoldCache.list || []).filter(h => h.sourceWarehouse === branchSrc && h.orders && h.orders.length);
-    if (open.length) {
-      return confirm(
-        `📋 [${branchSrc}] 주문서 보류가 ${open.length}건 있습니다 (${open.map(h => h.createdAt || h.date).join(', ')}).\n\n` +
-        `이 입고가 그 주문서 물건이면 [취소]를 누르고 보류 목록에서 그 주문서를 불러와 제출하세요.\n` +
-        `그래야 그 주문서의 발주가 완료됩니다.\n\n` +
-        `[확인]: 주문서 없이 입고 — 어떤 주문서의 발주도 바뀌지 않습니다.\n` +
-        `(주문서로 예약된 ${branchSrc} 재고는 쓸 수 없어, 예약분을 넘으면 입고가 거절됩니다)`
-      );
-    }
+    if (open.length && !confirm(
+      `📋 [${branchSrc}] 주문서 보류가 ${open.length}건 있습니다 (${open.map(h => h.createdAt || h.date).join(', ')}).\n\n` +
+      `이 입고가 그 주문서 물건이면 [취소]를 누르고 보류 목록에서 그 주문서를 불러와 제출하세요.\n` +
+      `그래야 그 주문서의 발주가 완료됩니다.\n\n` +
+      `[확인]: 주문서 없이 입고 — 어떤 주문서의 발주도 바뀌지 않습니다.\n` +
+      `(주문서로 예약된 ${branchSrc} 재고는 쓸 수 없어, 예약분을 넘으면 입고가 거절됩니다)`
+    )) return;
   }
-  return true;
+  proceed(null);
 }
 
-function confirmSubmitCore() {
+// 주문서 수량(base: orderedKey → {units, bc, name, color}) 대비 장바구니가 모자란 줄과 넘치는 줄.
+// 모자란 줄에는 발주 품목 id(itemId)를 붙인다(발주 이월에 필요).
+function inShortfallPlan(base, refs, overSuffix) {
+  const cart = inCartUnitsMap(records);
+  const itemIds = new Map();
+  (refs || []).forEach(r => (r.orders || []).forEach(o => {
+    if (o && o.itemId) itemIds.set(orderedKey(o.itemName, o.color, Number(o.boxContent) || 1), o.itemId);
+  }));
+  const shortLines = [];
+  const overLines = [];
+  base.forEach((o, k) => {
+    const c = cart.get(k);
+    const cu = c ? c.units : 0;
+    if (cu < o.units) {
+      shortLines.push({ key: k, name: o.name, color: o.color, bc: o.bc, ordered: o.units, received: cu, short: o.units - cu, itemId: itemIds.get(k) || null });
+    }
+  });
+  if (overSuffix) {
+    cart.forEach((c, k) => {
+      const o = base.get(k);
+      const ou = o ? o.units : 0;
+      if (c.units > ou) overLines.push(`• ${c.name} (${c.color}): 발주보다 ${formatUnitsAsBoxes(c.units - ou, c.bc)} 더 입고(${overSuffix})`);
+    });
+  }
+  shortLines.sort((a, b) => a.name.localeCompare(b.name) || a.color.localeCompare(b.color));
+  return { shortLines, overLines };
+}
+
+// 미입고 물량 이월 확인창. 줄마다 체크와 다시 주문할 수량(미입고분 이하)을 고른다.
+//  [다시 주문하고 제출] → proceed(carryover) · [잔량 취소하고 제출] → proceed(null) · [돌아가기] → 아무것도 안 함
+function openInCarryoverDialog(ctx, proceed) {
+  const old = document.getElementById('inCarryoverModal');
+  if (old) old.remove();
+  const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+  const fmt = (u, bc) => bc > 1 ? formatUnitsAsBoxes(u, bc) : `${u}개`;
+
+  const rowsHtml = ctx.lines.map((l, i) => {
+    const boxes = Math.floor(l.short / l.bc);
+    const units = l.short % l.bc;
+    const boxInput = l.bc > 1
+      ? `<input type="number" min="0" data-i="${i}" data-f="box" value="${boxes}" style="width:52px;padding:3px;text-align:right;"> 상자 `
+      : '';
+    return `<tr data-i="${i}">
+      <td style="text-align:center;padding:5px;"><input type="checkbox" data-i="${i}" data-f="chk" checked></td>
+      <td style="padding:5px;">${esc(l.name)} <span style="color:#64748b;">(${esc(l.color)})</span></td>
+      <td style="padding:5px;text-align:right;white-space:nowrap;">${esc(fmt(l.ordered, l.bc))}</td>
+      <td style="padding:5px;text-align:right;white-space:nowrap;">${l.received ? esc(fmt(l.received, l.bc)) : '<span style="color:#dc2626;">삭제</span>'}</td>
+      <td style="padding:5px;white-space:nowrap;">${boxInput}<input type="number" min="0" data-i="${i}" data-f="unit" value="${l.bc > 1 ? units : l.short}" style="width:52px;padding:3px;text-align:right;"> 개</td>
+    </tr>`;
+  }).join('');
+
+  const wrap = document.createElement('div');
+  wrap.id = 'inCarryoverModal';
+  wrap.style.cssText = 'position:fixed;inset:0;background:rgba(15,23,42,0.6);z-index:10050;display:flex;align-items:center;justify-content:center;padding:12px;box-sizing:border-box;';
+  wrap.innerHTML = `
+    <div style="background:#fff;border-radius:10px;max-width:640px;width:100%;max-height:90vh;overflow:auto;padding:16px 18px;box-shadow:0 16px 40px rgba(0,0,0,0.35);font-size:10pt;">
+      <div style="font-size:12pt;font-weight:800;margin-bottom:6px;">📦 미입고 물량을 다시 주문하시겠습니까?</div>
+      <div style="color:#334155;line-height:1.5;margin-bottom:10px;">
+        ${esc(ctx.title)}보다 적게 입고합니다(차량 공간 부족 등). 체크한 수량은
+        ${ctx.withOrders ? `<b>${esc(ctx.src)} 발주(예약)를 유지한 채</b> ` : ''}새 입고 보류(주문서)로 넘어갑니다.
+        체크하지 않은 수량은 ${ctx.withOrders ? '발주가 취소됩니다' : '주문서에서 빠집니다'}.
+      </div>
+      <table style="width:100%;border-collapse:collapse;">
+        <thead><tr style="background:#f1f5f9;">
+          <th style="padding:5px;width:34px;"><input type="checkbox" data-f="all" checked title="전체 선택"></th>
+          <th style="padding:5px;text-align:left;">품목</th>
+          <th style="padding:5px;text-align:right;">주문</th>
+          <th style="padding:5px;text-align:right;">이번 입고</th>
+          <th style="padding:5px;text-align:left;">다시 주문</th>
+        </tr></thead>
+        <tbody>${rowsHtml}</tbody>
+      </table>
+      ${ctx.overLines.length ? `<div style="margin-top:10px;color:#92400e;background:#fffbeb;border:1px solid #fcd34d;border-radius:6px;padding:6px 8px;white-space:pre-line;">${esc(ctx.overLines.join('\n'))}</div>` : ''}
+      <div id="inCarryoverError" style="display:none;margin-top:8px;color:#dc2626;font-weight:700;"></div>
+      <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;margin-top:14px;">
+        <button type="button" data-act="back" style="padding:8px 12px;">돌아가기</button>
+        <button type="button" data-act="cancel" style="padding:8px 12px;background:#e2e8f0;">잔량 취소하고 제출</button>
+        <button type="button" data-act="carry" style="padding:8px 12px;background:#2563eb;color:#fff;font-weight:700;">다시 주문하고 제출</button>
+      </div>
+    </div>`;
+  document.body.appendChild(wrap);
+
+  const q = sel => Array.from(wrap.querySelectorAll(sel));
+  const allChk = wrap.querySelector('input[data-f="all"]');
+  allChk.addEventListener('change', () => q('input[data-f="chk"]').forEach(c => { c.checked = allChk.checked; }));
+  q('input[data-f="chk"]').forEach(c => c.addEventListener('change', () => {
+    allChk.checked = q('input[data-f="chk"]').every(x => x.checked);
+  }));
+  const close = () => wrap.remove();
+  const showErr = msg => {
+    const el = wrap.querySelector('#inCarryoverError');
+    el.textContent = msg;
+    el.style.display = msg ? 'block' : 'none';
+  };
+
+  wrap.querySelector('[data-act="back"]').onclick = close;
+  wrap.querySelector('[data-act="cancel"]').onclick = () => {
+    if (!confirm('미입고 수량을 다시 주문하지 않고 ' + (ctx.withOrders ? '발주를 취소' : '주문서에서 뺀') + ' 뒤 제출합니다. 계속하시겠습니까?')) return;
+    close();
+    proceed(null);
+  };
+  wrap.querySelector('[data-act="carry"]').onclick = () => {
+    const picked = [];
+    for (let i = 0; i < ctx.lines.length; i++) {
+      const l = ctx.lines[i];
+      const chk = wrap.querySelector(`input[data-f="chk"][data-i="${i}"]`);
+      if (!chk || !chk.checked) continue;
+      const boxEl = wrap.querySelector(`input[data-f="box"][data-i="${i}"]`);
+      const unitEl = wrap.querySelector(`input[data-f="unit"][data-i="${i}"]`);
+      const b = boxEl ? Math.floor(Number(boxEl.value) || 0) : 0;
+      const u = unitEl ? Math.floor(Number(unitEl.value) || 0) : 0;
+      if (b < 0 || u < 0) return showErr(`${l.name} (${l.color}): 수량은 0 이상이어야 합니다.`);
+      const units = b * l.bc + u;
+      if (units > l.short) return showErr(`${l.name} (${l.color}): 미입고분(${fmt(l.short, l.bc)})보다 많이 다시 주문할 수 없습니다.`);
+      if (units > 0) picked.push({ line: l, units });
+    }
+    if (!picked.length) return showErr('다시 주문할 품목을 체크하고 수량을 입력하세요. 다시 주문하지 않으려면 [잔량 취소하고 제출]을 누르세요.');
+    if (ctx.withOrders) {
+      const noId = picked.find(p => !p.line.itemId);
+      if (noId) return showErr(`${noId.line.name} (${noId.line.color}): 발주 품목을 찾지 못했습니다. 보류 목록에서 주문서를 다시 불러와 주세요.`);
+    }
+    close();
+    proceed(buildInCarryover(ctx, picked));
+  };
+}
+
+// 이월할 새 주문서(입고 보류)의 행과 발주 수량
+function buildInCarryover(ctx, picked) {
+  const locEl = document.getElementById('location');
+  const adminEl = document.getElementById('adminSelect');
+  const dtEl = document.getElementById('datetime');
+  const location = (locEl && locEl.value) || '';
+  const rows = [];
+  const items = [];
+  picked.forEach(({ line, units }) => {
+    const boxes = Math.floor(units / line.bc);
+    const loose = units % line.bc;
+    const base = {
+      itemName: line.name, color: line.color, boxContent: line.bc, location,
+      warehouse: ctx.target, targetWarehouse: ctx.target, sourceWarehouse: ctx.src || null
+    };
+    if (boxes > 0) rows.push(Object.assign({}, base, { boxQty: boxes, individualQty: 0, unitType: 'box' }));
+    if (loose > 0) rows.push(Object.assign({}, base, { boxQty: 0, individualQty: loose, unitType: 'individual' }));
+    if (ctx.withOrders && line.itemId) items.push({ item_id: line.itemId, box_qty: boxes, unit_qty: loose });
+  });
+  return {
+    records: rows,
+    items,
+    holdDate: (dtEl && dtEl.value) || '',
+    createdLabel: `${new Date().toLocaleString()} (미입고 이월)`,
+    admin: (adminEl && adminEl.value) || ''
+  };
+}
+
+// extra.carryover: 입고 미입고분 이월(confirmInboundOrderEffect에서 고름) — 불러온 주문서의 남은 발주를 새 주문서로 옮긴다.
+function confirmSubmitCore(extra) {
+  const carryover = currentType === 'in' && extra && extra.carryover ? extra.carryover : null;
   if (!records.length) {
     alert('제출할 데이터가 없습니다.');
     const confirmModalDiv = document.getElementById('confirmModal');
@@ -6702,7 +6865,7 @@ function confirmSubmitCore() {
   const registerDestination = type === 'out' && !!(moveRegBox && moveRegBox.checked && moveRegBox.closest('#moveRegisterOpt').style.display !== 'none');
   // 입고: 이 장바구니로 불러온 보류(주문서)를 함께 보내, 그 주문서의 발주만 완료·잔량 취소한다.
   const submitArgs = type === 'out' ? [records, adminValue, { holdRefs: getCartHoldRefs(), registerDestination }]
-    : type === 'in' ? [records, adminValue, { holdRefs: getCartHoldRefs('in').map(r => ({ id: r.id, version: r.version })) }]
+    : type === 'in' ? [records, adminValue, { holdRefs: getCartHoldRefs('in').map(r => ({ id: r.id, version: r.version })), carryover }]
     : [records, adminValue];
   callServer(typeConfig[type].processFunction, submitArgs, {
     key: 'submitForm',
@@ -6766,7 +6929,10 @@ function confirmSubmitCore() {
         }
 
         if (type === 'out') refreshAdjWarehouseStock(true);
-        alert('입출고가 성공적으로 처리되었습니다.');
+        const carried = type === 'in' && result && result.carryoverHold;
+        alert('입출고가 성공적으로 처리되었습니다.' + (carried
+          ? `\n\n📦 미입고 물량은 새 입고 보류(주문서)로 넘어갔습니다${carried.sourceWarehouse ? ` — [${carried.sourceWarehouse}] 발주(예약)는 그대로 유지됩니다` : ''}.\n다음에 실을 때 보류 목록에서 불러와 제출하세요.`
+          : ''));
         // ★ [데이터 정합성 보장: 즉시 확정 커밋 패턴]
         // 인쇄 성공 여부/취소와 무관하게 서버 커밋 성공 즉시 장바구니/스토리지 정리 완료 -> 재고 이중 차감 원천 봉쇄
         records = [];
@@ -7841,7 +8007,8 @@ function loadPending() {
       onSuccess: res => {
         const fresh = mapServerInHold(res || {});
         const refs = modeChoice === 'append' ? getCartHoldRefs('in').filter(r => r.id !== fresh.serverId) : [];
-        refs.push({ id: fresh.serverId, version: fresh.version, src: fresh.sourceWarehouse, orders: fresh.orders });
+        // records: 발주 없는 주문서도 제출 때 미입고분(주문서 수량 − 입고 수량)을 계산할 수 있게 원래 행을 둔다.
+        refs.push({ id: fresh.serverId, version: fresh.version, src: fresh.sourceWarehouse, orders: fresh.orders, records: fresh.records });
         setCartHoldRefs(refs, 'in');
         applyLoadedPending(fresh, modeChoice, targetIndex);
         refreshInHolds();

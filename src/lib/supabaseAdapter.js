@@ -1030,14 +1030,30 @@ export const serverMethods = {
       ? opts.holdRefs.filter(ref => ref && ref.id).map(ref => ({ id: ref.id, version: Number(ref.version) }))
       : []
 
+    // 입고 미입고분 이월: { records, items:[{item_id, box_qty, unit_qty}], holdDate, createdLabel, admin }
+    // 불러온 주문서의 남은 발주를 취소하지 않고 새 주문서로 옮긴다(같은 트랜잭션, 예약 유지).
+    const carryover = mode === 'in' && holdRefs.length && opts && opts.carryover &&
+      Array.isArray(opts.carryover.records) && opts.carryover.records.length
+      ? {
+          records: opts.carryover.records,
+          items: (Array.isArray(opts.carryover.items) ? opts.carryover.items : [])
+            .filter(i => i && i.item_id)
+            .map(i => ({ item_id: i.item_id, box_qty: Math.abs(Number(i.box_qty || 0)), unit_qty: Math.abs(Number(i.unit_qty || 0)) })),
+          holdDate: opts.carryover.holdDate || '',
+          createdLabel: opts.carryover.createdLabel || '',
+          admin: opts.carryover.admin || ''
+        }
+      : null
+
     const fingerprint = JSON.stringify({
-      txType, sourceWh, partner, itemsPayload, effectiveTargetWarehouse, pendingFromWarehouse, holdRefs
+      txType, sourceWh, partner, itemsPayload, effectiveTargetWarehouse, pendingFromWarehouse, holdRefs,
+      carryItems: carryover ? carryover.items : null, carryRows: carryover ? carryover.records.length : 0
     })
     const idemKey = takeIdempotencyKey('process_transaction', fingerprint)
 
     let rpcResult
     try {
-      const { data, error: rpcErr } = await supabase.rpc('rpc_process_transaction', {
+      const rpcArgs = {
         p_tx_type: txType,
         p_warehouse: sourceWh,
         p_partner: partner,
@@ -1051,7 +1067,10 @@ export const serverMethods = {
         p_pending_from_warehouse: pendingFromWarehouse,
         p_idempotency_key: idemKey,
         p_hold_refs: holdRefs.length ? holdRefs : null
-      })
+      }
+      // 이월할 때만 보낸다(이월 없는 입출고는 예전과 같은 인자로 호출).
+      if (carryover) rpcArgs.p_carryover = carryover
+      const { data, error: rpcErr } = await supabase.rpc('rpc_process_transaction', rpcArgs)
 
       if (rpcErr) {
         console.error('rpc_process_transaction 실패:', rpcErr)
@@ -1113,6 +1132,7 @@ export const serverMethods = {
       targetWarehouse: effectiveTargetWarehouse,
       partner: partner,
       moveRegistration,
+      carryoverHold: rpcResult?.carryover_hold || null,
       updatedItems: authoritativeItems,
       stockVerified: !freshErr,
       integrity: {

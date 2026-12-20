@@ -20,6 +20,8 @@ DECLARE
   v_n INT;
   v_json JSONB;
   v_def TEXT;
+  v_d UUID;
+  v_new UUID;
 BEGIN
   SELECT id INTO v_item FROM public.items WHERE item_name = '__SMOKETEST_ITEM__' LIMIT 1;
   IF v_item IS NULL THEN RAISE EXCEPTION 'TEST_FAIL: smoke item missing'; END IF;
@@ -119,6 +121,50 @@ BEGIN
   v_def := pg_get_functiondef('public.rpc_process_transaction_apply(text,text,text,text,text,text,jsonb,text,text)'::regprocedure);
   IF position('fn_complete_hold_orders' IN v_def) = 0 OR position('fn_receipt_inbound_hold_ids' IN v_def) = 0 THEN RAISE EXCEPTION 'TEST_FAIL 9b'; END IF;
   v_log := v_log || '9 patches ok; ';
+
+  -- 미입고분 이월: SMOKETEST 실재고 3, 열린 발주 C 1 → 가용 2. 주문서 D 2상자 중 1상자 입고 후 1상자 이월
+  INSERT INTO public.inbound_holds (source_warehouse, partner_name, records) VALUES ('SMOKETEST', 'SMOKETEST', '[{"x":1}]') RETURNING id INTO v_d;
+  PERFORM public.fn_reconcile_inbound_hold_orders(v_d, 'SMOKETEST', jsonb_build_array(jsonb_build_object('item_id', v_item, 'box_qty', 2, 'unit_qty', 0)), 'T');
+  PERFORM set_config('wms.inbound_hold_ids', v_d::TEXT, true);
+  PERFORM public.rpc_process_transaction_apply('INBOUND', 'MAIN', 'SMOKETEST', 'T', 'ZZTEST-5', 'test', jsonb_build_array(jsonb_build_object('item_id', v_item, 'box_qty', 1, 'unit_qty', 0)), NULL, 'SMOKETEST');
+  v_new := public.fn_carry_over_inbound_holds(ARRAY[v_d], 'SMOKETEST',
+    jsonb_build_object('records', '[{"x":2}]'::JSONB, 'items', jsonb_build_array(jsonb_build_object('item_id', v_item, 'box_qty', 1, 'unit_qty', 0))), 'T');
+  v_n := public.fn_cancel_inbound_hold_orders(ARRAY[v_d]);
+  PERFORM set_config('wms.inbound_hold_ids', '', true);
+  IF v_new IS NULL OR v_n <> 0 THEN RAISE EXCEPTION 'TEST_FAIL 10a: new=% cancelled=%', v_new, v_n; END IF;
+  SELECT COALESCE(SUM(box_qty),0) INTO v_open_a FROM public.pending_orders WHERE inbound_hold_id = v_new AND status = 'PENDING';
+  SELECT COALESCE(SUM(box_qty),0) INTO v_open_b FROM public.pending_orders WHERE inbound_hold_id = v_d AND status = 'PENDING';
+  IF v_open_a <> 1 OR v_open_b <> 0 THEN RAISE EXCEPTION 'TEST_FAIL 10b: new=% old=%', v_open_a, v_open_b; END IF;
+  SELECT count(*) INTO v_n FROM public.inbound_holds WHERE id = v_new AND source_warehouse = 'SMOKETEST' AND target_warehouse = 'MAIN' AND partner_name = 'SMOKETEST';
+  IF v_n <> 1 THEN RAISE EXCEPTION 'TEST_FAIL 10c: carry hold meta'; END IF;
+  v_log := v_log || '10 carryover moves reservation ok; ';
+
+  -- 예약 유지: 실재고 2 = C 1 + 이월 1 → 이월 주문서를 2로 늘리면 거절
+  v_ok := FALSE;
+  BEGIN
+    PERFORM public.fn_reconcile_inbound_hold_orders(v_new, 'SMOKETEST', jsonb_build_array(jsonb_build_object('item_id', v_item, 'box_qty', 2, 'unit_qty', 0)), 'T');
+  EXCEPTION WHEN OTHERS THEN
+    v_ok := SQLERRM LIKE '%가용재고 부족%';
+  END;
+  IF NOT v_ok THEN RAISE EXCEPTION 'TEST_FAIL 11: over carry not rejected'; END IF;
+  v_log := v_log || '11 carry keeps ATP ok; ';
+
+  -- 이월 수량 0(품목 없음)이면 옮긴 발주 모두 취소 · 이월 없음(NULL)이면 보류도 안 만듦 · 발주 없는 이월은 발주 안 건드림
+  v_d := public.fn_carry_over_inbound_holds(ARRAY[v_new], 'SMOKETEST', jsonb_build_object('records', '[{"x":3}]'::JSONB, 'items', '[]'::JSONB), 'T');
+  SELECT COALESCE(SUM(box_qty),0) INTO v_open_a FROM public.pending_orders WHERE inbound_hold_id IN (v_d, v_new) AND status = 'PENDING';
+  IF v_open_a <> 0 THEN RAISE EXCEPTION 'TEST_FAIL 12a: %', v_open_a; END IF;
+  IF public.fn_carry_over_inbound_holds(ARRAY[v_new], 'SMOKETEST', NULL, 'T') IS NOT NULL THEN RAISE EXCEPTION 'TEST_FAIL 12b'; END IF;
+  v_new := public.fn_carry_over_inbound_holds(ARRAY[v_c], NULL, jsonb_build_object('records', '[{"x":4}]'::JSONB), 'T');
+  SELECT COALESCE(SUM(box_qty),0) INTO v_open_a FROM public.pending_orders WHERE inbound_hold_id = v_c AND status = 'PENDING';
+  SELECT count(*) INTO v_n FROM public.inbound_holds WHERE id = v_new AND source_warehouse IS NULL;
+  IF v_open_a <> 1 OR v_n <> 1 THEN RAISE EXCEPTION 'TEST_FAIL 12c: C=% hold=%', v_open_a, v_n; END IF;
+  v_log := v_log || '12 carry edge cases ok; ';
+
+  v_def := pg_get_functiondef('public.rpc_process_transaction(text,text,text,text,text,text,jsonb,text,text,text,jsonb,jsonb)'::regprocedure);
+  IF position('fn_carry_over_inbound_holds' IN v_def) = 0 THEN RAISE EXCEPTION 'TEST_FAIL 13'; END IF;
+  SELECT count(*) INTO v_n FROM pg_proc WHERE proname = 'rpc_process_transaction' AND pronamespace = 'public'::regnamespace;
+  IF v_n <> 1 THEN RAISE EXCEPTION 'TEST_FAIL 13b: overloads=%', v_n; END IF;
+  v_log := v_log || '13 wrapper ok; ';
 
   RAISE EXCEPTION 'ALL_TESTS_PASSED_ROLLBACK: %', v_log;
 END;

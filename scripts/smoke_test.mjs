@@ -92,7 +92,8 @@ async function processTx(db, payload) {
     p_target_warehouse: payload.targetWarehouse ?? null,
     p_pending_from_warehouse: payload.pendingFromWarehouse ?? null,
     p_idempotency_key: randomUUID(),
-    p_hold_refs: payload.holdRefs ?? null
+    p_hold_refs: payload.holdRefs ?? null,
+    ...(payload.carryover ? { p_carryover: payload.carryover } : {})
   })
   if (error) throw error
   return data
@@ -648,6 +649,57 @@ async function main() {
     if (!(Number(data.cancelled_orders) > 0)) throw new Error(`취소된 발주: ${JSON.stringify(data)}`)
     assertEqual(await inHoldOrderBoxes(inHoldA.id), null, '주문서 A (삭제됨)')
     for (const inv of inHoldInvoices.slice().reverse()) await deleteInvoice(inv, 'INBOUND')
+    assertEqual((await readStock(db, itemId, TEST_WAREHOUSE_CODE)).box_qty, 0, `${TEST_WAREHOUSE_CODE} 박스재고 (정리 후)`)
+    assertEqual((await readStock(db, itemId, 'MAIN')).box_qty, 0, 'MAIN 박스재고 (정리 후)')
+  })
+
+  // 미입고분 이월: 주문서 일부만 입고하고 남은 수량을 새 주문서로 넘기면 발주(예약)가 끊기지 않고 옮겨져야 한다.
+  const carryRecords = boxes => [{ itemName: TEST_ITEM_NAME, color: TEST_ITEM_COLOR, boxContent: TEST_ITEM_PACK, boxQty: boxes, individualQty: 0 }]
+  const receiveWithCarry = (boxes, hold, carryBoxes) => processTx(db, {
+    txType: 'INBOUND', warehouse: 'MAIN', pendingFromWarehouse: TEST_WAREHOUSE_CODE,
+    items: [{ item_id: itemId, box_qty: boxes, unit_qty: 0 }],
+    holdRefs: [{ id: hold.id, version: hold.version }],
+    carryover: {
+      records: carryRecords(carryBoxes),
+      items: [{ item_id: itemId, box_qty: carryBoxes, unit_qty: 0 }],
+      createdLabel: '스모크테스트 이월'
+    }
+  })
+  const carryInvoices = []
+
+  await step(`TEST 5-I5: 미입고분 이월 — 주문서 4상자 중 1상자 입고, 3상자 새 주문서로(예약 유지), 다시 1상자 입고·1상자만 이월`, async () => {
+    carryInvoices.push((await processTx(db, { txType: 'INBOUND', warehouse: TEST_WAREHOUSE_CODE, items: [{ item_id: itemId, box_qty: 5, unit_qty: 0 }] })).invoice_no)
+    const holdC = await saveInHold(4)
+    let holdD = await saveInHold(1)
+
+    const res1 = await receiveWithCarry(1, await loadInHold(holdC), 3)
+    carryInvoices.push(res1.invoice_no)
+    const carry1 = res1.carryover_hold
+    if (!carry1 || !carry1.id) throw new Error(`이월 주문서가 없습니다: ${JSON.stringify(res1)}`)
+    assertEqual(Number(res1.cancelled_orders), 0, '이월 시 취소된 원 주문서 발주')
+    assertEqual(await inHoldOrderBoxes(holdC.id), null, '원 주문서 C (입고 후 삭제됨)')
+    assertEqual(await inHoldOrderBoxes(carry1.id), 3, '이월 주문서 발주(상자)')
+    assertEqual(await inHoldOrderBoxes(holdD.id), 1, '다른 주문서 D 발주(상자) — 그대로')
+    assertEqual(carry1.sourceWarehouse, TEST_WAREHOUSE_CODE, '이월 주문서 출발창고')
+    // 실재고 4 = 이월 3 + D 1 → 예약이 유지되어 새 주문서는 1상자도 못 잡는다.
+    await expectFailure(() => saveInHold(1), /가용재고 부족/, '이월로 유지된 예약을 넘는 새 주문서')
+
+    const res2 = await receiveWithCarry(1, await loadInHold(carry1), 1)
+    carryInvoices.push(res2.invoice_no)
+    const carry2 = res2.carryover_hold
+    assertEqual(await inHoldOrderBoxes(carry1.id), null, '이월 주문서 1 (입고 후 삭제됨)')
+    assertEqual(await inHoldOrderBoxes(carry2.id), 1, '두 번째 이월 주문서 발주(상자) — 1상자만 이월, 1상자 취소')
+
+    await expectFailure(() => processTx(db, {
+      txType: 'OUTBOUND', warehouse: TEST_WAREHOUSE_CODE, items: [{ item_id: itemId, box_qty: 1, unit_qty: 0 }],
+      carryover: { records: carryRecords(1), items: [] }
+    }), /입고에서만/, '출고에 이월 인자')
+
+    for (const h of [carry2, holdD]) {
+      const { error } = await db.rpc('rpc_delete_inbound_hold', { p_id: h.id, p_version: h.version })
+      if (error) throw error
+    }
+    for (const inv of carryInvoices.slice().reverse()) await deleteInvoice(inv, 'INBOUND')
     assertEqual((await readStock(db, itemId, TEST_WAREHOUSE_CODE)).box_qty, 0, `${TEST_WAREHOUSE_CODE} 박스재고 (정리 후)`)
     assertEqual((await readStock(db, itemId, 'MAIN')).box_qty, 0, 'MAIN 박스재고 (정리 후)')
   })
