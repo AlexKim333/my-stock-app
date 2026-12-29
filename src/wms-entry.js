@@ -3,6 +3,7 @@ import { supabase, WMS_AUTH_STORAGE_KEY, readWmsSessionToken } from './lib/supab
 import { initStockSync } from './lib/stockSync.js'
 import { printReceipt } from './lib/receiptPrint.js'
 import { allocateZoneUnits, unitsToBoxUnit } from './lib/zoneAllocation.js'
+import { resolvePackVariant } from './lib/packVariant.js'
 import FlexSearch from 'flexsearch'
 
 // 0. ktk-wms-v2 동급 최강 FlexSearch 초고속 검색엔진 전역 등록
@@ -13,6 +14,8 @@ window.printReceipt = printReceipt
 // 센트로 구역 출고창고 자동 배정 (index.html 출고입력)
 window.allocateZoneUnits = allocateZoneUnits
 window.unitsToBoxUnit = unitsToBoxUnit
+// 품명이 같고 박스당수량만 다른 품목 구분 (index.html 주문서 스캔)
+window.resolvePackVariant = resolvePackVariant
 
 
 // 1. Supabase 브릿지 설치

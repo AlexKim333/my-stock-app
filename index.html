@@ -5198,7 +5198,7 @@ function selectItem(name, color, boxContent) {
     const existingIndex = records.findIndex(r => {
       const rName = (r.itemName || '').trim().toLowerCase();
       const rColor = (r.color || 'SURTIDO').trim().toLowerCase();
-      return rName === cleanName && rColor === cleanColor;
+      return rName === cleanName && rColor === cleanColor && !isDifferentPack(r.boxContent, boxContent);
     });
 
     if (existingIndex >= 0) {
@@ -5346,9 +5346,13 @@ function checkItemAndStock(itemName, color, boxContent, qty, unitType) {
     const itName = (it.name || '').trim();
     const itColor = (it.color || 'SURTIDO').trim().toLowerCase();
     const itBoxContent = Number(it.boxContent) || 0;
-    return (itName === trimmedName && itColor === normColor && (normBoxContent <= 0 || itBoxContent === normBoxContent)) ||
-           (itName === trimmedName && itColor === normColor);
+    return itName === trimmedName && itColor === normColor && (normBoxContent <= 0 || itBoxContent === normBoxContent);
   });
+
+  // 1-1순위: 규격이 맞는 품목이 없을 때만 품명 + 색상 일치
+  if (!item) {
+    item = stockSrc.find(it => (it.name || '').trim() === trimmedName && (it.color || 'SURTIDO').trim().toLowerCase() === normColor);
+  }
 
   // 2순위: 품명 완전 일치 + SURTIDO fallback
   if (!item) {
@@ -5677,7 +5681,8 @@ function addRecord() {
     if (currentType === 'adj') {
       const existingIndex = records.findIndex(r => 
         (r.itemName || '').trim().toLowerCase() === (formData.itemName || '').trim().toLowerCase() &&
-        (r.color || 'SURTIDO').trim().toLowerCase() === (formData.color || 'SURTIDO').trim().toLowerCase()
+        (r.color || 'SURTIDO').trim().toLowerCase() === (formData.color || 'SURTIDO').trim().toLowerCase() &&
+        !isDifferentPack(r.boxContent, formData.boxContent)
       );
       if (existingIndex !== -1) {
         const exist = records[existingIndex];
@@ -5899,6 +5904,33 @@ function exitEditMode() {
   if (btnCancel) btnCancel.style.display = 'none';
 }
 
+// 재고 목록을 품명+색상+박스당수량으로 찾는 표. 적힌 품명 그대로를 먼저, 공백·하이픈을 뺀 품명을 다음으로 찾는다.
+function buildStockPackMap(list) {
+  const map = new Map();
+  (list || []).forEach(s => {
+    const name = (s.name || '').trim();
+    const tail = `__${(s.color || 'SURTIDO').trim().toLowerCase()}__${Number(s.boxContent) || 0}`;
+    map.set(`=${name}${tail}`, s);
+    const cleanKey = name.replace(/[\s_\-]/g, '').toLowerCase() + tail;
+    if (!map.has(cleanKey)) map.set(cleanKey, s);
+  });
+  return map;
+}
+
+function findStockByPack(map, rec) {
+  if (!map || !(Number(rec.boxContent) > 0)) return null;
+  const name = (rec.itemName || '').trim();
+  const tail = `__${(rec.color || 'SURTIDO').trim().toLowerCase()}__${Number(rec.boxContent)}`;
+  return map.get(`=${name}${tail}`) || map.get(name.replace(/[\s_\-]/g, '').toLowerCase() + tail) || null;
+}
+
+// 두 행의 박스당수량이 서로 다른 품목을 가리키는가(한쪽이라도 비어 있으면 구분할 수 없으므로 같은 것으로 본다)
+function isDifferentPack(a, b) {
+  const x = Number(a) || 0;
+  const y = Number(b) || 0;
+  return x > 0 && y > 0 && x !== y;
+}
+
 function updateTable() {
   const tbody = document.getElementById('tableBody');
   if (!tbody) return;
@@ -5918,11 +5950,13 @@ function updateTable() {
   let stockCleanMap = null;
   let stockSurtidoMap = null;
   let stockNameMap = null;
+  let stockPackMap = null; // 품명·색상이 같고 입수만 다른 품목 구분용
   if (stockList && stockList.length > 0) {
     stockExactMap = new Map();
     stockCleanMap = new Map();
     stockSurtidoMap = new Map();
     stockNameMap = new Map();
+    stockPackMap = buildStockPackMap(stockList);
     for (let i = 0; i < stockList.length; i++) {
       const s = stockList[i];
       const sName = (s.name || '').trim();
@@ -5979,7 +6013,8 @@ function updateTable() {
       if (stockExactMap) {
         const recCleanName = (rec.itemName || '').replace(/[\s_\-]/g, '').toLowerCase();
         const recCleanColor = (rec.color || 'SURTIDO').trim().toLowerCase();
-        const sInfo = stockCleanMap.get(recCleanName + '__' + recCleanColor)
+        const sInfo = findStockByPack(stockPackMap, rec)
+                   || stockCleanMap.get(recCleanName + '__' + recCleanColor)
                    || stockExactMap.get(recCleanName + '__' + recCleanColor)
                    || stockSurtidoMap.get(recCleanName)
                    || stockNameMap.get(recCleanName)
@@ -6040,7 +6075,8 @@ function updateTable() {
         const recCleanName = recRawName.replace(/[\s_\-]/g, '').toLowerCase();
         const recCleanColor = (rec.color || 'SURTIDO').trim().toLowerCase();
         // 1순위: 품명 정확 일치 -> 2순위: 정규화 일치(재고 우선) -> 3순위: SURTIDO fallback -> 4순위: 품명 일치
-        const sInfo = stockExactMap.get(recRawName + '__' + recCleanColor)
+        const sInfo = findStockByPack(stockPackMap, rec)
+                   || stockExactMap.get(recRawName + '__' + recCleanColor)
                    || (stockCleanMap && stockCleanMap.get(recCleanName + '__' + recCleanColor))
                    || stockSurtidoMap.get(recCleanName)
                    || stockNameMap.get(recCleanName)
@@ -6152,7 +6188,7 @@ function updateTable() {
       } else if (rec.isAlias) {
         matchTooltip = `[별명 룰북 100% 매칭]\n• OCR 원문: ${rec.rawModel}${rec.rawColor ? ' (' + rec.rawColor + ')' : ''}\n• 매칭 품목: ${rec.itemName} (${rec.color})\n• 별명 적용: ${rec.aliasName || rec.rawModel} ➡️ ${rec.itemName}\n• 일치율: 100%\n(출고처: ${rec.location || '미지정'})`;
       } else if (rec.rawModel) {
-        matchTooltip = `[AI 매칭 분석]\n• OCR 원문: ${rec.rawModel}${rec.rawColor ? ' (' + rec.rawColor + ')' : ''}\n• 매칭 품목: ${rec.itemName} (${rec.color})\n• AI 일치율: ${rate}%\n(출고처: ${rec.location || '미지정'})`;
+        matchTooltip = `[AI 매칭 분석]\n• OCR 원문: ${rec.rawModel}${rec.rawColor ? ' (' + rec.rawColor + ')' : ''}\n• 매칭 품목: ${rec.itemName} (${rec.color})\n• AI 일치율: ${rate}%${rec.packNote ? '\n• ' + rec.packNote : ''}\n(출고처: ${rec.location || '미지정'})`;
       } else {
         matchTooltip = `일치율: ${rate}% (직접 입력 / 확정)\n(출고처: ${rec.location || '미지정'})`;
       }
@@ -6279,6 +6315,12 @@ function updateRecord(index, field, value) {
     if (rec[field] !== newVal) {
       rec[field] = newVal;
       changed = true;
+      if (field === 'boxContent' && rec.packNote) {
+        // 입수를 사람이 직접 정했으므로 '입수 확인 필요' 표시를 끝낸다.
+        delete rec.packNote;
+        rec.isManualEdited = true;
+        rec.matchRate = 100;
+      }
     }
   } else if (field === 'boxQty' || field === 'individualQty') {
     const valStr = String(value || '').trim();
@@ -6483,7 +6525,8 @@ function showConfirmModal() {
     if (reviewRows.length > 0) {
       const list = reviewRows.map(r =>
         `• ${escapeHtml(r.itemName)} (${escapeHtml(r.color || 'SURTIDO')}) ${r.matchRate}%` +
-        (r.rawModel ? ` — 주문서 원문: ${escapeHtml(r.rawModel)}` : '')
+        (r.rawModel ? ` — 주문서 원문: ${escapeHtml(r.rawModel)}` : '') +
+        (r.packNote ? ` — ${escapeHtml(r.packNote)}` : '')
       ).join('<br>');
       warnEl.innerHTML = `<strong>⚠️ 확인 필요 ${reviewRows.length}건</strong> — 주문서와 다른 품목으로 잡혔을 수 있습니다. ` +
         `노란 행을 확인한 뒤 제출하세요.<br>${list}`;
@@ -9095,11 +9138,13 @@ function printWorkOrder(source) {
   let stockCleanMap = null;
   let stockSurtidoMap = null;
   let stockNameMap = null;
+  let stockPackMap = null; // 품명·색상이 같고 입수만 다른 품목 구분용
   if (stockDataCache && stockDataCache.length > 0) {
     stockExactMap = new Map();
     stockCleanMap = new Map();
     stockSurtidoMap = new Map();
     stockNameMap = new Map();
+    stockPackMap = buildStockPackMap(stockDataCache);
     for (let i = 0; i < stockDataCache.length; i++) {
       const s = stockDataCache[i];
       const sName = (s.name || '').trim();
@@ -9178,7 +9223,8 @@ function printWorkOrder(source) {
       const recRawName = (rec.itemName || '').trim();
       const recCleanName = recRawName.replace(/[\s_\-]/g, '').toLowerCase();
       const recCleanColor = (rec.color || 'SURTIDO').trim().toLowerCase();
-      const sInfo = stockExactMap.get(recRawName + '__' + recCleanColor)
+      const sInfo = findStockByPack(stockPackMap, rec)
+                 || stockExactMap.get(recRawName + '__' + recCleanColor)
                  || (stockCleanMap && stockCleanMap.get(recCleanName + '__' + recCleanColor))
                  || stockSurtidoMap.get(recCleanName)
                  || stockNameMap.get(recCleanName)
@@ -11451,7 +11497,7 @@ function onStockAuditSheetExtracted(res) {
       location: (currentAdjType === 'increment' ? '재고추가' : '재고치환'),
       adjType: currentAdjType,
       unitType: (inv.boxes > 0 ? 'box' : 'individual'),
-      matchRate: matchScore,
+      ...withPackReview(itemName, color, matchScore),
       rawModel: inv.modelo_raw || inv.modelo || '', // 'OCR 원문'은 카탈로그 보정 전 원문
       ...ocrSampleTag(res.ocrSampleId),
       rawColor: inv.color || ''
@@ -11536,7 +11582,7 @@ function applyCartaDePorteDelta(res) {
         location: res.origin_warehouse || 'PANTACO',
         unitType: 'box',
         _isNewAdded: true,
-        matchRate: matchScore,
+        ...withPackReview(itemName, color, matchScore),
         rawModel: inv.modelo_raw || inv.modelo || '', // 'OCR 원문'은 카탈로그 보정 전 원문
       ...ocrSampleTag(res.ocrSampleId),
         rawColor: inv.color || ''
@@ -11604,7 +11650,7 @@ function loadCartaDePorteDirectly(res) {
       boxContent: boxContent,
       location: originWh,
       unitType: 'box',
-      matchRate: matchScore,
+      ...withPackReview(itemName, color, matchScore),
       rawModel: inv.modelo_raw || inv.modelo || '', // 'OCR 원문'은 카탈로그 보정 전 원문
       ...ocrSampleTag(res.ocrSampleId),
       rawColor: inv.color || ''
@@ -11674,6 +11720,18 @@ function formatOcrTimingLine(res) {
 
 // 일치율이 이 값 미만이면 '확인 필요'(⚠️). 장바구니 배지 기준(95↑ 초록, 80↑ 파랑, 그 아래 ⚠️)과 같다.
 const REVIEW_MATCH_RATE = 80;
+
+function packAmbiguityNote(packs) {
+  return `입수 확인 필요: 이 품목은 박스당 ${packs.join('개 / ')}개 규격이 따로 있습니다`;
+}
+
+/** 입수를 읽지 않는 스캔(송장·재고조사표): 같은 품명에 입수가 여러 개면 일치율을 ⚠️로 낮추고 이유를 단다. */
+function withPackReview(itemName, color, matchScore) {
+  const { ambiguous, packs } = window.resolvePackVariant(stockDataCache, itemName, color);
+  return ambiguous
+    ? { matchRate: Math.min(matchScore, Math.round(DIFFERENT_CODE_MAX_SCORE * 100)), packNote: packAmbiguityNote(packs) }
+    : { matchRate: matchScore };
+}
 
 /** 사람이 확인해야 하는 행인가(직접 수정했거나 별명으로 확정된 행은 제외). */
 function needsMatchReview(rec) {
@@ -12141,7 +12199,7 @@ function selectDisambiguatedLocation(selectedLoc) {
       const matchKey = `${newRec.itemName.replace(/[\s_\-]/g, '').toUpperCase()}__${newRec.color.replace(/[\s_\-]/g, '').toUpperCase()}`;
       // 확인 필요(⚠️) 행은 기존 행과 합치지 않는다(수량이 섞이고 ⚠️가 가려짐).
       const existingRec = needsMatchReview(newRec) ? null : records.find(r =>
-        !needsMatchReview(r) &&
+        !needsMatchReview(r) && !isDifferentPack(r.boxContent, newRec.boxContent) &&
         `${r.itemName.replace(/[\s_\-]/g, '').toUpperCase()}__${(r.color || 'SURTIDO').replace(/[\s_\-]/g, '').toUpperCase()}` === matchKey
       );
 
@@ -12597,6 +12655,18 @@ function onHandwrittenExtracted(data) {
       parsedBoxes = parseInt(rawQtyExpr.replace(/[^\d]/g, ''), 10) || 0;
     }
 
+    // 4-1. 품명·색상이 같고 입수만 다른 품목(예: QDPM666 144개/288개)은 적힌 입수('4 x 144'의 144)로 고른다.
+    // 적힌 입수로 정할 수 없으면 임의로 확정하지 않고 확인 필요(⚠️)로 남긴다.
+    const packVariant = window.resolvePackVariant(stockDataCache, finalItemName, finalColor, parsedPackQty);
+    if (packVariant.item) {
+      finalItemName = packVariant.item.name;
+      finalBoxContent = packVariant.item.boxContent;
+      lastItemInfo = packVariant.item;
+      lastBaseModel = finalItemName;
+    }
+    const packNote = packVariant.ambiguous ? packAmbiguityNote(packVariant.packs) : '';
+    if (packNote) rowMatchScore = Math.min(rowMatchScore, DIFFERENT_CODE_MAX_SCORE);
+
     let rowBoxQty = 0;
     let rowIndivQty = 0;
 
@@ -12623,11 +12693,11 @@ function onHandwrittenExtracted(data) {
 
     if (rowBoxQty === 0 && rowIndivQty === 0) return;
 
-    // 5. 1줄 통합용 맵에 누적 (동일 품명 + 색상 기준)
+    // 5. 1줄 통합용 맵에 누적 (동일 품명 + 색상 + 박스당수량 기준)
     // 확인이 필요한 줄(⚠️)은 같은 품목이라도 합치지 않는다. 합치면 일치율이 섞여 ⚠️가 사라지고 수량도 섞인다
     // (예: 'YE5015 2' + 카탈로그에 없는 'YE5017 1' → 'YE5015 3상자 88%').
     const rowNeedsReview = rowMatchScore < REVIEW_MATCH_RATE / 100;
-    const itemKey = `${finalItemName.replace(/[\s_\-]/g, '').toUpperCase()}__${finalColor.replace(/[\s_\-]/g, '').toUpperCase()}` +
+    const itemKey = `${finalItemName.replace(/[\s_\-]/g, '').toUpperCase()}__${finalColor.replace(/[\s_\-]/g, '').toUpperCase()}__${Number(finalBoxContent) || 0}` +
       (rowNeedsReview ? `__REVIEW${consolidatedMap.size}` : '');
 
     if (!consolidatedMap.has(itemKey)) {
@@ -12635,6 +12705,7 @@ function onHandwrittenExtracted(data) {
         itemName: finalItemName,
         color: finalColor,
         boxContent: finalBoxContent,
+        packNote,
         boxQty: 0,
         individualQty: 0,
         location: activeLocation || '',
@@ -12653,8 +12724,9 @@ function onHandwrittenExtracted(data) {
       boxes: rowBoxQty,
       indiv: rowIndivQty,
       score: rowMatchScore,
-      isAlias: matchRes ? !!matchRes.isAlias : false,
-      rawAlias: (matchRes && matchRes.isAlias) ? (matchRes.rawAlias || rawModel || '') : ''
+      // 별명으로 품명이 확정돼도 입수가 불확실하면 확인 필요로 남긴다(별명 행은 확인 대상에서 빠지므로).
+      isAlias: !!(matchRes && matchRes.isAlias && !packNote),
+      rawAlias: (matchRes && matchRes.isAlias && !packNote) ? (matchRes.rawAlias || rawModel || '') : ''
     });
   });
 
@@ -12676,6 +12748,7 @@ function onHandwrittenExtracted(data) {
       unitType: (group.boxQty > 0 && group.individualQty === 0) ? 'box' : 'individual',
       rawSourcesCount: group.rawSources.length,
       matchRate: matchRate,
+      ...(group.packNote ? { packNote: group.packNote } : {}),
       rawModel: group.rawSources.map(s => s.rawModel).filter(Boolean).join(', '),
       rawColor: group.rawSources.map(s => s.rawColor).filter(Boolean).join(', '),
       isAlias: group.rawSources.some(s => s.isAlias),
@@ -12720,7 +12793,7 @@ function onHandwrittenExtracted(data) {
         const matchKey = `${newRec.itemName.replace(/[\s_\-]/g, '').toUpperCase()}__${newRec.color.replace(/[\s_\-]/g, '').toUpperCase()}`;
         // 확인 필요(⚠️) 행은 기존 행과 합치지 않는다(수량이 섞이고 ⚠️가 가려짐).
         const existingRec = needsMatchReview(newRec) ? null : records.find(r =>
-          !needsMatchReview(r) &&
+          !needsMatchReview(r) && !isDifferentPack(r.boxContent, newRec.boxContent) &&
           `${r.itemName.replace(/[\s_\-]/g, '').toUpperCase()}__${(r.color || 'SURTIDO').replace(/[\s_\-]/g, '').toUpperCase()}` === matchKey
         );
 
@@ -16582,7 +16655,7 @@ function selectMobileAdjItem(index) {
     const rColor = (r.color || 'SURTIDO').trim().toLowerCase();
     const itName = (item.name || '').trim().toLowerCase();
     const itColor = (item.color || 'SURTIDO').trim().toLowerCase();
-    return rName === itName && rColor === itColor;
+    return rName === itName && rColor === itColor && !isDifferentPack(r.boxContent, item.boxContent);
   });
 
   if (existingSessionIndex >= 0) {
@@ -17005,7 +17078,7 @@ function editMobileSessionItem(index) {
   let found = null;
   const adjSource = getAdjStockSource();
   if (adjSource) {
-    found = adjSource.find(it => {
+    found = findStockByPack(buildStockPackMap(adjSource), r) || adjSource.find(it => {
       const itN = (it.name || '').replace(/[\s_\-]/g, '').toLowerCase();
       const itC = (it.color || 'SURTIDO').trim().toLowerCase();
       return itN === cleanName && itC === cleanColor;

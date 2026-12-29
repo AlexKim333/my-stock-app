@@ -26,6 +26,7 @@ const jsFiles = [
   'src/lib/stockSync.js',
   'src/lib/receiptPrint.js',
   'src/lib/zoneAllocation.js',
+  'src/lib/packVariant.js',
   'api/ai-query.js',
   'api/ocr.js'
 ];
